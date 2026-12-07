@@ -23,11 +23,14 @@ A deterministic Rubik's Cube solver built for make.fun's "Build the best Rubik's
   search pruned by corner/slice-permutation and edge/slice-permutation
   pattern databases, with a per-view memo of finished subgroup states.
 - Six views (three subgroup axes, each also inverted) are searched per
-  cube. A node pool is allocated in stages by phase-1 depth. Deep rounds
-  first run as capped passes over every view (improving leaves are found
-  early under best-first ordering), then rounds that improved are
-  completed, then remaining rounds run cheapest-first.
-- Work is budgeted by node count (30M nodes), never by wall clock, so two
+  cube. A node pool is allocated in stages by phase-1 depth, cheapest
+  estimated round first within each stage. The d1 = 13 rounds are always
+  completed, never skipped (a skipped round loses the decompositions
+  that only exist at that exact phase-1 length); capped d1 = 14 passes
+  then touch every deep round of the worst cubes early (improving leaves
+  are found early under best-first ordering), rounds that improved are
+  completed next, and reserves keep the deep completions funded.
+- Work is budgeted by node count (36M nodes), never by wall clock, so two
   runs of the program produce byte-identical output. Solutions are
   written as soon as they improve, so a wall-clock kill still leaves a
   complete, valid output set.
@@ -41,12 +44,15 @@ moves). `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` override the paths.
 ## Measured results
 
 - Practice set (kit checker): score 743,334 / 1,000,000, all 10 cubes
-  solved in 16-20 moves (183 total against par 150), about 42 seconds of
-  CPU including table generation, peak memory about 450 MB.
-- Fuzz: 200 fast-check scrambles (18-25 moves, seed 20261208) plus 10
+  solved in 16-20 moves (183 total against par 150), about 47 seconds of
+  CPU including table generation, peak memory about 450-480 MB.
+- Fresh holdout: 10 kit-generator sets (seeds sha256 of
+  "rubiks-round3-holdout-1..10", 100 cubes), run head-to-head against
+  the previous entry on the same sets: mean score 746,716 against
+  739,070 (mean margin +7,646, 95% CI +2,619..+12,673), with 12 cubes
+  solved in fewer moves, 88 tied, and none solved in more moves.
+- Fuzz: 200 fast-check scrambles (18-25 moves, seed 20261209) plus 10
   edge cases, all solved and replay-verified with the kit cube model:
-  210/210, average 16.15 moves, max 20. Three further kit-generator
-  batches (seeds sha256 of "rubiks-round2-seed-1..3") scored 717,154 /
-  760,707 / 714,641 with the kit checker, 10/10 solved each.
+  210/210, average 15.9 moves, max 20.
 - Determinism: two runs from different working directories produce
   byte-identical `solution.txt` files (verified with diff/sha256).

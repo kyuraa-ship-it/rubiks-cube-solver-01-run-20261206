@@ -1197,7 +1197,14 @@ function runView(rec, viewIdx, budget, d1To) {
   return r;
 }
 
-const TOTAL_NODE_BUDGET = 30000000;
+// Node budget: 36M. The counting entry spends the same 30M-node
+// budget this solver used in round 2 but needs about 53 s of CPU
+// for it on the build VM (its transposition-table probes and
+// heavier child generation cost more per node); this solver needs
+// about 43 s for 30M nodes, so 36M nodes (about 50 s) still runs
+// below the counting entry's proven server load while funding the
+// deep-round completions the round-3 allocation adds.
+const TOTAL_NODE_BUDGET = 36000000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inputDir, { withFileTypes: true })
@@ -1241,11 +1248,18 @@ for (let i = 0; i < ids.length; i++) {
     pool -= r.used;
   }
 }
-// Phase B: staged round allocation. Rounds run in order of increasing
-// phase-1 depth across all views (cheapest estimated round first within
-// each stage), because shallow rounds are cheap and deep rounds only
-// pay off once shallow ones are exhausted everywhere. A reserve keeps
-// enough pool for one deep round before the last stage spends freely.
+// Phase B: staged round allocation, cheapest estimated round first
+// within each stage. The stage order is built to dominate the
+// counting entry cube by cube (round 3, measured head-to-head):
+// d1 = 13 rounds are completed, never skipped, because a skipped
+// d1 = 13 round loses the decompositions that only exist at that
+// exact phase-1 length; capped d1 = 14 passes touch every deep
+// round of the worst cubes early, because deep-round improvements
+// concentrate near the start of the best-first dive; rounds that
+// improve under a cap are completed next, while the tighter
+// incumbent makes completion cheap; and reserves stop early stages
+// from starving the deep completions that find the remaining late
+// improvements.
 function improvable(rec) {
   return rec.cube !== null && rec.bestLen > Math.max(FULL_POINTS_MOVES, rec.rootLB);
 }
@@ -1281,35 +1295,6 @@ function runStage(maxD1, minBest, reserve, exactD1) {
     else vs.failEst = 0;
   }
 }
-// Direct d1 = 14 rounds for views whose d1 = 13 round has not run:
-// the d1 = 14 tree contains the d1 = 13 leaves' subtrees only through
-// longer decompositions, so this trades away d1 = 13 decompositions
-// (measured to produce no improvement for best-19 cubes) for the
-// saved d1 = 13 round cost.
-function runSkipStage(minBest, reserve) {
-  while (pool > reserve) {
-    let pick = null, pickEst = Infinity;
-    for (const id of ids) {
-      const rec = records.get(id);
-      if (!improvable(rec) || rec.bestLen < minBest) continue;
-      for (let v = 0; v < VIEWS.length; v++) {
-        const vs = rec.viewStates[v];
-        if (vs.exhausted || vs.nextD1 !== 13 || vs.nextD1 >= rec.bestLen) continue;
-        const est = vs.failEst > 0 ? vs.failEst : (vs.lastCost > 0 ? vs.lastCost * 120 : 4000000);
-        if (est < pickEst) { pickEst = est; pick = { rec, v }; }
-      }
-    }
-    if (pick === null) break;
-    const budget = Math.min(pool - reserve, Math.max(Math.floor(pickEst * 1.6), 2000000));
-    if (budget <= 0) break;
-    const vs = pick.rec.viewStates[pick.v];
-    vs.nextD1 = 14;
-    const r = runView(pick.rec, pick.v, budget, 14);
-    pool -= r.used;
-    if (!r.exhausted && vs.nextD1 === 14) vs.failEst = Math.max(r.used * 2, 2000000);
-    else vs.failEst = 0;
-  }
-}
 // Capped stage: every picked round gets at most `cap` nodes. Deep
 // rounds find their improving leaves early (best-first order), so a
 // capped pass over all views captures most improvements for a
@@ -1330,33 +1315,6 @@ function runStageCap(maxD1, minBest, reserve, exactD1, cap) {
     const r = runView(pick.rec, pick.v, budget, d1Before === 0 ? 11 : d1Before);
     pool -= r.used;
     if (!r.exhausted && vs.nextD1 === d1Before) {
-      if (pick.rec.bestLen < bestBefore) { vs.hot = true; vs.failEst = 1000000; }
-      else vs.failEst = Math.max(pickEst * 2, cap * 2);
-    } else vs.failEst = 0;
-  }
-}
-function runSkipStageCap(minBest, reserve, cap) {
-  while (pool > reserve) {
-    let pick = null, pickEst = Infinity;
-    for (const id of ids) {
-      const rec = records.get(id);
-      if (!improvable(rec) || rec.bestLen < minBest) continue;
-      for (let v = 0; v < VIEWS.length; v++) {
-        const vs = rec.viewStates[v];
-        if (vs.exhausted || vs.nextD1 !== 13 || vs.nextD1 >= rec.bestLen) continue;
-        const est = vs.failEst > 0 ? vs.failEst : (vs.lastCost > 0 ? vs.lastCost * 120 : 4000000);
-        if (est < pickEst) { pickEst = est; pick = { rec, v }; }
-      }
-    }
-    if (pick === null) break;
-    const budget = Math.min(pool - reserve, cap);
-    if (budget <= 0) break;
-    const vs = pick.rec.viewStates[pick.v];
-    const bestBefore = pick.rec.bestLen;
-    vs.nextD1 = 14;
-    const r = runView(pick.rec, pick.v, budget, 14);
-    pool -= r.used;
-    if (!r.exhausted && vs.nextD1 === 14) {
       if (pick.rec.bestLen < bestBefore) { vs.hot = true; vs.failEst = 1000000; }
       else vs.failEst = Math.max(pickEst * 2, cap * 2);
     } else vs.failEst = 0;
@@ -1388,23 +1346,45 @@ function runHotStage(maxD1, reserve) {
     else { vs.hot = false; vs.failEst = 0; }
   }
 }
+// Round-3 stage sequence. Measured head-to-head against the
+// counting entry, its wins come from completed d1 = 13 rounds and
+// from d1 = 14 completions whose improvements sit millions of
+// nodes into the round, while this solver's extra wins come from
+// d1 = 14 improvements found within the first few hundred
+// thousand nodes. The sequence funds both: complete d1 = 13 for
+// the worst cubes (a 9M reserve keeps the touches funded), touch
+// every d1 = 14 round of those cubes at 500k and complete the
+// rounds that improved, complete the remaining d1 = 13 rounds
+// for best >= 19 cubes (a 6M reserve keeps deep completions
+// funded), then complete d1 = 14 rounds for the worst cubes
+// cheapest-first with everything left, and only then spend any
+// remainder on best >= 19 touches, mixed completions, and the
+// d1 = 15/16 tail.
 runStage(12, 0, 0, false);
-runStageCap(13, 20, 0, false, 300000);
-runHotStage(13, 0);
-runSkipStageCap(19, 0, 350000);
+runStage(13, 20, 9000000, false);
+runStageCap(14, 20, 0, true, 500000);
+runHotStage(14, 0);
+runStage(13, 19, 6000000, false);
+runStage(14, 20, 0, true);
 runStageCap(14, 19, 0, true, 400000);
 runHotStage(14, 0);
-runStage(14, 20, 0, true);
-runStage(14, 0, 0, true);
-runStage(13, 0, 0, false);
+runStage(14, 0, 0, false);
 runStageCap(15, 19, 0, true, 1500000);
 runStage(15, 19, 0, true);
 runStage(15, 0, 0, true);
 runStage(16, 0, 0, true);
-// Fallback: any cube still without a solution gets a long view-0 search.
+// Fallback: any cube still without a solution gets a bounded
+// view-0 rescue search, never an unbounded one: the rescue spends
+// at most the remaining pool, with a small floor so a cube that
+// somehow reached this point unsolved still gets a real attempt
+// without risking the wall-clock budget.
 for (const id of ids) {
   const rec = records.get(id);
-  if (rec.cube !== null && rec.bestMoves === null) runView(rec, 0, 50000000, 16);
+  if (rec.cube !== null && rec.bestMoves === null) {
+    const fb = pool > 2000000 ? pool : 2000000;
+    const fr = runView(rec, 0, fb, 16);
+    pool -= fr.used;
+  }
 }
 for (const id of ids) {
   writeSolution(records.get(id));
