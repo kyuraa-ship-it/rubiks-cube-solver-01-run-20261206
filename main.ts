@@ -709,9 +709,11 @@ function solvesCube(cube, moves) {
 }
 
 // ---------------------------------------------------------------------------
-// Driver. Six views per cube (three subgroup axes x inverse). Pass 1 gives
-// every cube a fair share of the node pool on view 0; later passes spend the
-// leftover on the cubes with the longest solutions, trying other views.
+// Driver. Six views per cube (three subgroup axes x inverse). Phase A
+// gives every view of every cube a small slice on shallow rounds; later
+// stages spend the leftover on deeper rounds, cheapest first. (Mirror
+// views were tried and reverted: under a fixed node pool they dilute
+// the deep rounds that produce the improvements.)
 // ---------------------------------------------------------------------------
 const VIEWS = [
   { rot: 0, inv: false, mir: false },
