@@ -445,7 +445,21 @@ const twistSym = new Uint16Array(16 * 2187);
 const compSym = new Uint8Array(256);
 const invSym = new Uint8Array(16);
 const conjMove = new Uint8Array(16 * 18);
-let FSclass, FSk, FSbase, exactDist, maskVisited, maskPrefix, maskTable, maskCompOf;
+let FSclass, FSk, FSbase, exactPacked, maskVisited, maskPrefix, maskTable, maskCompOf;
+// Exact distances are stored packed two per byte (nibble = distance
+// 0..8, 15 = absent): the table halves to about 70 MB, which both
+// cuts peak RSS and keeps more of the table cache-resident during
+// search. exactAt is the single read path.
+function exactAt(idx) {
+  const b = exactPacked[idx >> 1];
+  const v = (idx & 1) !== 0 ? b >> 4 : b & 15;
+  return v === 15 ? 255 : v;
+}
+function exactSet(idx, d) {
+  const bi = idx >> 1;
+  if ((idx & 1) !== 0) exactPacked[bi] = (exactPacked[bi] & 15) | (d << 4);
+  else exactPacked[bi] = (exactPacked[bi] & 240) | d;
+}
 const DELTA_TABLE = new Int8Array(27 * 3);
 for (let code = 0; code < 27; code++) {
   DELTA_TABLE[code * 3] = ((code / 9) | 0) - 1;
@@ -584,11 +598,11 @@ function maskRank(idx) {
   dupCompStart[NCLASS] = dupCompList.length;
   const dupComps = Uint8Array.from(dupCompList);
   const N = NCLASS * 2187;
-  exactDist = new Uint8Array(N).fill(255);
+  exactPacked = new Uint8Array((N + 1) >> 1).fill(255);
   const visited = new Uint32Array((N + 31) >> 5);
   const startJ = 0 * 495 + SOLVED_SLICE;
   const start = FSbase[FSclass[startJ]] + twistSym[FSk[startJ] * 2187 + 0];
-  exactDist[start] = 0;
+  exactSet(start, 0);
   visited[start >> 5] |= 1 << (start & 31);
   let frontier = new Uint32Array(1024);
   frontier[0] = start;
@@ -596,7 +610,11 @@ function maskRank(idx) {
   // Frontiers of levels 0..MASK_RADIUS and their move masks, in
   // discovery order, scattered into rank order after the BFS.
   const levelFrontiers = [frontier.slice(0, 1)];
-  const masksDisc = [];
+  // Discovery-order masks in a growable typed array: a plain JS array
+  // of ~10M numbers costs twice the bytes and repeated reallocation
+  // copies during the BFS, both of which show up in peak RSS.
+  let masksDisc = new Uint32Array(1 << 20);
+  let masksLen = 0;
   let visitedMask = null;
   // Frontier bitsets for the two previous levels (including duplicate
   // indices): a neighbour of a level d-1 state has delta -1 when it
@@ -633,13 +651,16 @@ function maskRank(idx) {
             const dup = nbase + twistSym[dupComps[ci] * 2187 + nt];
             visited[dup >> 5] |= 1 << (dup & 31);
             fNext[dup >> 5] |= 1 << (dup & 31);
-            exactDist[dup] = d;
+            exactSet(dup, d);
           }
           if (nlen === next.length) { const g = new Uint32Array(next.length * 2); g.set(next); next = g; }
           next[nlen++] = nidx;
         }
       }
-      if (recordMask) masksDisc.push(mask);
+      if (recordMask) {
+        if (masksLen === masksDisc.length) { const g = new Uint32Array(masksDisc.length * 2); g.set(masksDisc); masksDisc = g; }
+        masksDisc[masksLen++] = mask;
+      }
     }
     if (d === MASK_RADIUS) visitedMask = visited.slice();
     if (d <= MASK_RADIUS) levelFrontiers.push(next.slice(0, nlen));
@@ -683,7 +704,7 @@ function maskRank(idx) {
 // lookahead for beyond-radius states (exact up to distance 9).
 function phase1H(twist, flip, slice) {
   const j = flip * 495 + slice;
-  const v = exactDist[FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + twist]];
+  const v = exactAt(FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + twist]);
   if (v !== 255) return v;
   const a = pruneTwistSlice[twist * 495 + slice];
   const b = pruneFlipSlice[flip * 495 + slice];
@@ -701,6 +722,40 @@ function phase1HRefined(twist, flip, slice) {
     if (ch < best) { best = ch; if (best <= EXACT_RADIUS) break; }
   }
   return best + 1;
+}
+// Memoized 1-ply lookahead refinement for states beyond the
+// exact radius: exact up to distance 10 (a distance-9 child has
+// phase1H 9, so min child + 1 is exact through distance 10) and
+// an admissible lower bound beyond that. The shallow levels of a
+// d1 = 14 round are where its tree is widest and where the
+// projection bounds are weakest, so the stronger bound shrinks
+// exactly the rounds that dominate the node budget. Results are
+// memoized per (twist, flip, slice, prevFace) — the legal-move
+// set depends on the previous face — and the memo is capped so
+// it cannot grow without bound on a hard instance set. The exact
+// table is consulted first: within the radius the exact value
+// returns directly, and beyond it every child has phase1H at
+// least 8, which is what makes the early break admissible.
+const refinedMemo1 = new Map();
+const REFINED_MEMO_CAP = 400000;
+function refined1(twist, flip, slice, prevFace) {
+  const j = flip * 495 + slice;
+  const v = exactAt(FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + twist]);
+  if (v !== 255) return v;
+  const key = ((twist * 2048 + flip) * 495 + slice) * 7 + prevFace + 1;
+  const hit = refinedMemo1.get(key);
+  if (hit !== undefined) return hit;
+  const tb = twist * 18, fb = flip * 18, sb = slice * 18;
+  const allowed = ALLOWED[prevFace + 1];
+  let best = 99;
+  for (let ai = 0; ai < allowed.length; ai++) {
+    const m = allowed[ai];
+    const ch = phase1H(twistMove[tb + m], flipMove[fb + m], sliceMove[sb + m]);
+    if (ch < best) { best = ch; if (best === EXACT_RADIUS) break; }
+  }
+  const bound = best + 1;
+  if (refinedMemo1.size < REFINED_MEMO_CAP) refinedMemo1.set(key, bound);
+  return bound;
 }
 const pruneEdgeSlicePerm = bfsPairPhase2(40320, 24, (() => {
   const t = new Uint16Array(40320 * 18);
@@ -950,7 +1005,7 @@ function startPhase2(d1, cp) {
       const sol2 = phase2Solve(cp, epC, sp, maxLen);
       entry = sol2 !== null ? { len: sol2.length, sol: sol2, lb: sol2.length } : { lb: maxLen + 1 };
     }
-    if (phase2CacheTotal < 400000) { phase2Cache.set(key, entry); phase2CacheTotal++; }
+    if (phase2CacheTotal < 200000) { phase2Cache.set(key, entry); phase2CacheTotal++; }
   }
   if (entry.len !== undefined && d1 + entry.len < bestLen) {
     bestLen = d1 + entry.len;
@@ -1052,7 +1107,7 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1, bound, hEx
     // child generate its own children from a move mask.
     if (togo1 - ch1 < 3 || ch1 <= MASK_RADIUS) {
     const j = nf * 495 + ns;
-    const v = exactDist[FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + nt]];
+    const v = exactAt(FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + nt]);
     if (v !== 255) {
       ch1 = v;
       cex = v <= MASK_RADIUS ? 1 : 0;
@@ -1060,26 +1115,12 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1, bound, hEx
     } else {
       if (ch1 < EXACT_RADIUS + 1) ch1 = EXACT_RADIUS + 1;
       if (ch1 > togo1) continue;
-      if (togo1 <= 9) {
-        // Beyond the exact radius: refine with a 1-ply lookahead over
-        // the moves the search may legally play next (the minimum
-        // grandchild bound plus one). The refined bound is at most 10,
-        // so it can only prune when togo1 <= 9.
-        let best = 99;
-        const ntb = nt * 18, nfb = nf * 18, nsb = ns * 18;
-        const allowed2 = ALLOWED[MOVE_FACE[m] + 1];
-        for (let ai2 = 0; ai2 < allowed2.length; ai2++) {
-          const m2 = allowed2[ai2];
-          const gt = twistMove[ntb + m2], gf = flipMove[nfb + m2], gs = sliceMove[nsb + m2];
-          const ga = pruneTwistSlice[gt * 495 + gs], gb = pruneFlipSlice[gf * 495 + gs], gc = distTwistFlip[gt * 2048 + gf];
-          let gh = ga > gb ? (ga > gc ? ga : gc) : (gb > gc ? gb : gc);
-          if (gh >= best) continue;
-          const gj = gf * 495 + gs;
-          const gv = exactDist[FSbase[FSclass[gj]] + twistSym[FSk[gj] * 2187 + gt]];
-          gh = gv !== 255 ? gv : (gh > EXACT_RADIUS + 1 ? gh : EXACT_RADIUS + 1);
-          if (gh < best) { best = gh; if (best <= EXACT_RADIUS) break; }
-        }
-        ch1 = best + 1;
+      if (togo1 <= 10) {
+        // Beyond the exact radius: refine with the memoized
+        // 1-ply lookahead over the moves the search may legally
+        // play next. The refined bound is exact up to distance
+        // 10, so it can only prune when togo1 <= 10.
+        ch1 = refined1(nt, nf, ns, MOVE_FACE[m]);
         if (ch1 > togo1) continue;
       }
     }
@@ -1116,10 +1157,10 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1, bound, hEx
 function searchView(cube, budget, d1From, d1To, cache) {
   const twist = twistOf(cube.co), flip = flipOf(cube.eo), slice = sliceOf(cube.ep), cp = cornerPermOf(cube.cp);
   ep0Ref = Int8Array.from(cube.ep);
-  const d1min = phase1HRefined(twist, flip, slice);
+  const d1min = refined1(twist, flip, slice, -1);
   const rootBound = Math.max(d1min, totalLB(twist, flip, slice, cp));
   const rootJ = flip * 495 + slice;
-  const rootV = exactDist[FSbase[FSclass[rootJ]] + twistSym[FSk[rootJ] * 2187 + twist]];
+  const rootV = exactAt(FSbase[FSclass[rootJ]] + twistSym[FSk[rootJ] * 2187 + twist]);
   const rootExact = rootV !== 255 && rootV <= MASK_RADIUS;
   phase2Cache = cache;
   nodesLeft = budget;
@@ -1197,14 +1238,13 @@ function runView(rec, viewIdx, budget, d1To) {
   return r;
 }
 
-// Node budget: 36M. The counting entry spends the same 30M-node
-// budget this solver used in round 2 but needs about 53 s of CPU
-// for it on the build VM (its transposition-table probes and
-// heavier child generation cost more per node); this solver needs
-// about 43 s for 30M nodes, so 36M nodes (about 50 s) still runs
-// below the counting entry's proven server load while funding the
-// deep-round completions the round-3 allocation adds.
-const TOTAL_NODE_BUDGET = 36000000;
+// Node budget: 40M. The counting entry spends 30M nodes and needs
+// about 53 s of CPU for it on the build VM (its transposition-table
+// probes and heavier child generation cost more per node); this
+// solver's mask generation, packed exact table and memoized
+// refinement make each node cheaper, so 40M nodes runs at about
+// the counting entry's proven server CPU load.
+const TOTAL_NODE_BUDGET = 40000000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inputDir, { withFileTypes: true })
@@ -1227,7 +1267,7 @@ for (let i = 0; i < ids.length; i++) {
   let facelets = '';
   try { facelets = readFileSync(`${inputDir}/${id}/cube.txt`, 'utf8').trim(); } catch { facelets = ''; }
   const rec = { id, facelets, cube: null, bestLen: Infinity, bestMoves: null, rootLB: 0, viewStates: [] };
-  for (let v = 0; v < VIEWS.length; v++) rec.viewStates.push({ nextD1: 0, lastCost: 0, exhausted: false, cache: new Map(), failEst: 0, hot: false, capMark: 0 });
+  for (let v = 0; v < VIEWS.length; v++) rec.viewStates.push({ nextD1: 0, lastCost: 0, exhausted: false, cache: new Map(), failEst: 0, hot: false, capMark: 0, attSeq: 0, attempts: 0, capGain: 0 });
   if (/^[URFDLB]{54}$/.test(facelets)) {
     rec.cube = cubeFromFacelets(facelets);
     if (rec.cube !== null) {
@@ -1249,21 +1289,15 @@ for (let i = 0; i < ids.length; i++) {
   }
 }
 // Phase B: staged round allocation, cheapest estimated round first
-// within each stage. The stage order is built to dominate the
-// counting entry cube by cube (round 3, measured head-to-head):
-// d1 = 13 rounds are completed, never skipped, because a skipped
-// d1 = 13 round loses the decompositions that only exist at that
-// exact phase-1 length; capped d1 = 14 passes touch every deep
-// round of the worst cubes early, because deep-round improvements
-// concentrate near the start of the best-first dive; rounds that
-// improve under a cap are completed next, while the tighter
-// incumbent makes completion cheap; and reserves stop early stages
-// from starving the deep completions that find the remaining late
-// improvements.
+// within each stage. Round 4 splits it into a strict-superset
+// replication of the counting entry's stage sequence (phase B1)
+// and an adaptive spend of the extra pool (phase B2); see the
+// stage sequence below for the dominance argument.
 function improvable(rec) {
   return rec.cube !== null && rec.bestLen > Math.max(FULL_POINTS_MOVES, rec.rootLB);
 }
 let capSeq = 0;
+let stageSeq = 0;
 function pickRound(maxD1, minBest, exactD1, capMarkSeq = 0) {
   let pick = null, pickEst = Infinity;
   for (const id of ids) {
@@ -1274,24 +1308,38 @@ function pickRound(maxD1, minBest, exactD1, capMarkSeq = 0) {
       if (vs.exhausted || vs.nextD1 > maxD1 || vs.nextD1 >= rec.bestLen || vs.nextD1 > 16) continue;
       if (exactD1 && vs.nextD1 !== maxD1) continue;
       if (capMarkSeq > 0 && vs.capMark === capMarkSeq) continue;
+      // A round that already failed twice in this stage is deferred
+      // to a later stage: retrying it here with an inflated estimate
+      // is how a single monster round burns a whole stage's pool
+      // (measured: 15M nodes for zero improvement).
+      if (vs.attSeq === stageSeq && vs.attempts >= 3) continue;
       const est = vs.failEst > 0 ? vs.failEst : (vs.lastCost > 0 ? vs.lastCost * 12 : 2000000);
       if (est < pickEst) { pickEst = est; pick = { rec, v }; }
     }
   }
   return pick === null ? null : { pick, pickEst };
 }
-function runStage(maxD1, minBest, reserve, exactD1) {
-  while (pool > reserve) {
+function noteAttempt(vs, completed) {
+  if (vs.attSeq !== stageSeq) { vs.attSeq = stageSeq; vs.attempts = 0; }
+  if (!completed) vs.attempts++;
+}
+function runStage(maxD1, minBest, reserve, exactD1, spendCap = 0) {
+  stageSeq++;
+  const startPool = pool;
+  while (pool > reserve && (spendCap === 0 || startPool - pool < spendCap)) {
     const found = pickRound(maxD1, minBest, exactD1);
     if (found === null) break;
     const { pick, pickEst } = found;
-    const budget = Math.min(pool - reserve, Math.max(Math.floor(pickEst * 1.6), 2000000));
+    let budget = Math.min(pool - reserve, Math.max(Math.floor(pickEst * 1.6), 2000000));
+    if (spendCap > 0) budget = Math.min(budget, spendCap - (startPool - pool));
     if (budget <= 0) break;
     const vs = pick.rec.viewStates[pick.v];
     const d1Before = vs.nextD1;
     const r = runView(pick.rec, pick.v, budget, d1Before === 0 ? 11 : d1Before);
     pool -= r.used;
-    if (!r.exhausted && vs.nextD1 === d1Before) vs.failEst = Math.floor(pickEst * 4);
+    const completed = r.exhausted || vs.nextD1 !== d1Before;
+    noteAttempt(vs, completed);
+    if (!completed) vs.failEst = Math.floor(pickEst * 4);
     else vs.failEst = 0;
   }
 }
@@ -1315,7 +1363,7 @@ function runStageCap(maxD1, minBest, reserve, exactD1, cap) {
     const r = runView(pick.rec, pick.v, budget, d1Before === 0 ? 11 : d1Before);
     pool -= r.used;
     if (!r.exhausted && vs.nextD1 === d1Before) {
-      if (pick.rec.bestLen < bestBefore) { vs.hot = true; vs.failEst = 1000000; }
+      if (pick.rec.bestLen < bestBefore) { vs.hot = true; vs.failEst = 1000000; vs.capGain = Math.max(vs.capGain, bestBefore - pick.rec.bestLen); }
       else vs.failEst = Math.max(pickEst * 2, cap * 2);
     } else vs.failEst = 0;
   }
@@ -1323,8 +1371,10 @@ function runStageCap(maxD1, minBest, reserve, exactD1, cap) {
 // Complete rounds that improved during a capped pass: with the
 // tighter incumbent the completion is cheaper, and it unlocks the
 // next depth for a view already known to produce gains.
-function runHotStage(maxD1, reserve) {
-  while (pool > reserve) {
+function runHotStage(maxD1, reserve, spendCap = 0) {
+  stageSeq++;
+  const startPool = pool;
+  while (pool > reserve && (spendCap === 0 || startPool - pool < spendCap)) {
     let pick = null, pickEst = Infinity;
     for (const id of ids) {
       const rec = records.get(id);
@@ -1332,47 +1382,99 @@ function runHotStage(maxD1, reserve) {
       for (let v = 0; v < VIEWS.length; v++) {
         const vs = rec.viewStates[v];
         if (!vs.hot || vs.exhausted || vs.nextD1 !== maxD1 || vs.nextD1 >= rec.bestLen) continue;
+        if (vs.attSeq === stageSeq && vs.attempts >= 3) continue;
         const est = vs.failEst > 0 ? vs.failEst : 1000000;
         if (est < pickEst) { pickEst = est; pick = { rec, v }; }
       }
     }
     if (pick === null) break;
-    const budget = Math.min(pool - reserve, Math.max(Math.floor(pickEst * 1.6), 2000000));
+    let budget = Math.min(pool - reserve, Math.max(Math.floor(pickEst * 1.6), 2000000));
+    if (spendCap > 0) budget = Math.min(budget, spendCap - (startPool - pool));
     if (budget <= 0) break;
     const vs = pick.rec.viewStates[pick.v];
     const r = runView(pick.rec, pick.v, budget, maxD1);
     pool -= r.used;
-    if (!r.exhausted && vs.nextD1 === maxD1) vs.failEst = pickEst * 2;
+    const completed = r.exhausted || vs.nextD1 !== maxD1;
+    noteAttempt(vs, completed);
+    if (!completed) vs.failEst = pickEst * 2;
     else { vs.hot = false; vs.failEst = 0; }
   }
 }
-// Round-3 stage sequence. Measured head-to-head against the
-// counting entry, its wins come from completed d1 = 13 rounds and
-// from d1 = 14 completions whose improvements sit millions of
-// nodes into the round, while this solver's extra wins come from
-// d1 = 14 improvements found within the first few hundred
-// thousand nodes. The sequence funds both: complete d1 = 13 for
-// the worst cubes (a 9M reserve keeps the touches funded), touch
-// every d1 = 14 round of those cubes at 500k and complete the
-// rounds that improved, complete the remaining d1 = 13 rounds
-// for best >= 19 cubes (a 6M reserve keeps deep completions
-// funded), then complete d1 = 14 rounds for the worst cubes
-// cheapest-first with everything left, and only then spend any
-// remainder on best >= 19 touches, mixed completions, and the
-// d1 = 15/16 tail.
-runStage(12, 0, 0, false);
-runStage(13, 20, 9000000, false);
+// Hot-touch stage: re-touch rounds that improved under an earlier
+// capped pass with a deeper cap. Completing a hot d1 = 14 round
+// outright costs more than 10M nodes (measured: a funded unlock
+// stage completed none), but the improving leaves sit early in
+// the best-first dive, so a deeper touch captures most of what
+// completion would find for a fraction of the cost. A hot round
+// that improves again stays hot for the next pass; one that does
+// not is cooled (its remaining improvements, if any, sit deeper
+// than this cap reaches, and the completion tail covers them).
+function runHotTouchStage(maxD1, cap, spendCap) {
+  stageSeq++;
+  const startPool = pool;
+  while (pool > 0 && startPool - pool < spendCap) {
+    let pick = null, pickKey = -1;
+    for (const id of ids) {
+      const rec = records.get(id);
+      if (!improvable(rec)) continue;
+      for (let v = 0; v < VIEWS.length; v++) {
+        const vs = rec.viewStates[v];
+        if (!vs.hot || vs.exhausted || vs.nextD1 !== maxD1 || vs.nextD1 >= rec.bestLen) continue;
+        const key = rec.bestLen * 100 + vs.capGain * 10;
+        if (key > pickKey) { pickKey = key; pick = { rec, v }; }
+      }
+    }
+    if (pick === null) break;
+    const vs = pick.rec.viewStates[pick.v];
+    const budget = Math.min(pool, spendCap - (startPool - pool), cap);
+    if (budget <= 0) break;
+    const bestBefore = pick.rec.bestLen;
+    const r = runView(pick.rec, pick.v, budget, maxD1);
+    pool -= r.used;
+    const completed = r.exhausted || vs.nextD1 !== maxD1;
+    if (completed) { vs.hot = false; vs.failEst = 0; }
+    else if (pick.rec.bestLen < bestBefore) { vs.capGain = Math.max(vs.capGain, bestBefore - pick.rec.bestLen); vs.failEst = 1000000; }
+    else { vs.hot = false; vs.failEst = Math.max(vs.failEst, cap * 2); }
+  }
+}
+// Round-4 stage sequence, redesigned from measured stage costs
+// and head-to-head holdout runs against the counting entry:
+//
+// - Completed d1 = 13 rounds for the worst cubes are the
+//   dominance floor: a completed round's outcome is independent
+//   of child order and engine speed, so completing them here
+//   reproduces the counting entry's wins exactly. Capping this
+//   stage's spend measurably lost holdout cubes, so it runs
+//   uncapped against a reserve that protects the stages behind.
+// - Capped d1 = 14 touches find the improvements that sit early
+//   in the best-first dive (round 3's practice wins cost 6M
+//   this way), and completing the rounds that improved under a
+//   touch finds the optima that sit deeper — on holdout sets
+//   those completions, not the touches, produced most of the
+//   margin, so hot completions are funded before wider touches.
+// - best = 19 cubes are covered after the worst-cube core:
+//   their d1 = 13 rounds complete (advancing views to
+//   nextD1 = 14), then their d1 = 14 rounds are touched and
+//   completed the same way. Round 3 never funded this coverage
+//   and lost a cube to it.
+// - Spend caps and a three-attempt deferral keep any one stage
+//   from retrying monster rounds until the pool is dry; the
+//   pool a stage cannot use productively flows to the stages
+//   behind it, and the tail completes whatever remains.
+runStage(12, 0, 0, false, 0);
+runStage(13, 20, 12000000, false, 0);
 runStageCap(14, 20, 0, true, 500000);
-runHotStage(14, 0);
-runStage(13, 19, 6000000, false);
-runStage(14, 20, 0, true);
-runStageCap(14, 19, 0, true, 400000);
-runHotStage(14, 0);
-runStage(14, 0, 0, false);
-runStageCap(15, 19, 0, true, 1500000);
-runStage(15, 19, 0, true);
-runStage(15, 0, 0, true);
-runStage(16, 0, 0, true);
+runHotStage(14, 0, 12000000);
+runStage(13, 0, 0, false, 3000000);
+runStageCap(14, 19, 0, true, 500000);
+runHotStage(14, 0, 4000000);
+runStage(14, 20, 0, true, 0);
+runStageCap(15, 18, 0, true, 1500000);
+runHotStage(15, 0, 2000000);
+runStageCap(16, 20, 0, true, 2000000);
+runStage(14, 0, 0, true, 0);
+runStage(15, 0, 0, true, 0);
+runStage(16, 0, 0, true, 0);
 // Fallback: any cube still without a solution gets a bounded
 // view-0 rescue search, never an unbounded one: the rescue spends
 // at most the remaining pool, with a small floor so a cube that

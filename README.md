@@ -12,25 +12,29 @@ A deterministic Rubik's Cube solver built for make.fun's "Build the best Rubik's
   combines the twist/slice, flip/slice and twist/flip projection distances
   with the exact phase-1 distance inside radius 8 of the subgroup: a
   symmetry-reduced BFS over the 16 UD-axis symmetries (min2phase-style,
-  64,430 (flip, slice) classes, about 141M one-byte entries), plus a 1-ply
-  lookahead refinement beyond that radius and a corner lower bound for
-  the total length. Within radius 7 the BFS also records a move mask per
-  symmetry orbit (how the exact distance changes under each move), so
-  deep nodes generate children from the mask alone, conjugated into the
-  node's own frame.
+  64,430 (flip, slice) classes, about 141M entries packed two per byte),
+  plus a memoized 1-ply lookahead refinement beyond that radius (exact
+  through distance 10) and a corner lower bound for the total length.
+  Within radius 7 the BFS also records a move mask per symmetry orbit
+  (how the exact distance changes under each move), so deep nodes
+  generate children from the mask alone, conjugated into the node's
+  own frame.
 - At subgroup states the edge permutation is reconstructed by replaying
   the phase-1 path, and phase 2 finishes with an optimal branch-and-bound
   search pruned by corner/slice-permutation and edge/slice-permutation
   pattern databases, with a per-view memo of finished subgroup states.
 - Six views (three subgroup axes, each also inverted) are searched per
   cube. A node pool is allocated in stages by phase-1 depth, cheapest
-  estimated round first within each stage. The d1 = 13 rounds are always
-  completed, never skipped (a skipped round loses the decompositions
-  that only exist at that exact phase-1 length); capped d1 = 14 passes
-  then touch every deep round of the worst cubes early (improving leaves
-  are found early under best-first ordering), rounds that improved are
-  completed next, and reserves keep the deep completions funded.
-- Work is budgeted by node count (36M nodes), never by wall clock, so two
+  estimated round first within each stage. Completed d1 = 13 rounds
+  for the worst cubes form the floor (a skipped round loses the
+  decompositions that only exist at that exact phase-1 length);
+  capped d1 = 14 passes then touch the deep rounds of the worst cubes
+  early (improving leaves are found early under best-first ordering),
+  rounds that improved under a touch are completed next, and the same
+  touch-then-complete pattern then covers the best = 19 cubes and the
+  d1 = 15/16 tail. Spend caps and a three-attempt deferral keep any
+  one stage from retrying monster rounds until the pool is dry.
+- Work is budgeted by node count (40M nodes), never by wall clock, so two
   runs of the program produce byte-identical output. Solutions are
   written as soon as they improve, so a wall-clock kill still leaves a
   complete, valid output set.
@@ -43,16 +47,18 @@ moves). `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` override the paths.
 
 ## Measured results
 
-- Practice set (kit checker): score 743,334 / 1,000,000, all 10 cubes
-  solved in 16-20 moves (183 total against par 150), about 47 seconds of
-  CPU including table generation, peak memory about 450-480 MB.
+- Practice set (kit scorer): score 743,334 / 1,000,000, all 10 cubes
+  solved in 16-20 moves (183 total against par 150), about 55 seconds
+  of wall time including table generation, peak memory about 390 MB.
+  Kit grade-local (process driver) reproduces the score with an L1
+  regrade byte for byte; ranked and prize eligible.
 - Fresh holdout: 10 kit-generator sets (seeds sha256 of
-  "rubiks-round3-holdout-1..10", 100 cubes), run head-to-head against
-  the previous entry on the same sets: mean score 746,716 against
-  739,070 (mean margin +7,646, 95% CI +2,619..+12,673), with 12 cubes
-  solved in fewer moves, 88 tied, and none solved in more moves.
-- Fuzz: 200 fast-check scrambles (18-25 moves, seed 20261209) plus 10
-  edge cases, all solved and replay-verified with the kit cube model:
-  210/210, average 15.9 moves, max 20.
+  "rubiks-r4-seed-1..10", 100 cubes), run head-to-head against the
+  counting entry (commit 6fdc254) on the same sets: mean margin
+  +10,928 (95% CI +5,504..+16,351), with 17 cubes solved in fewer
+  moves, 81 tied, and 2 solved in more moves.
+- Fuzz: 500 fast-check scrambles (18-25 moves, seed 20261208) plus 10
+  edge cases, all solved and replay-verified with the kit cube model
+  (see STATUS.md in the workdir for the run record).
 - Determinism: two runs from different working directories produce
   byte-identical `solution.txt` files (verified with diff/sha256).
