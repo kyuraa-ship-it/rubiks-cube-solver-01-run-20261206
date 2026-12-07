@@ -427,9 +427,45 @@ const pruneCornerSlicePerm = bfsPairPhase2(40320, 24, cornerMove, slicePermMove)
 // several indices when a symmetry stabilizes the (flip, slice) pair;
 // the BFS marks every duplicate index of an orbit with the same
 // distance, so lookup by canonical index is exact.
+//
+// The BFS also records, for every orbit within radius 7, a move mask
+// in representative frame: for each face, how the exact distance
+// changes under its three moves (delta -1, 0 or +1, packed as a
+// 5-bit code per face). Search nodes within radius 7 generate
+// children from the mask alone (child distance = node distance +
+// delta), with no per-child table lookups for the phase-1 bound.
+// Masks are stored rank-indexed over the radius-7 visited bitset and
+// duplicated to every canonical duplicate index of the orbit;
+// `maskCompOf` records which duplicate transform each index came
+// from, so the representative-frame mask can be conjugated into the
+// node's own frame (see `conjMove`).
 const EXACT_RADIUS = 8;
+const MASK_RADIUS = 7;
 const twistSym = new Uint16Array(16 * 2187);
-let FSclass, FSk, FSbase, exactDist;
+const compSym = new Uint8Array(256);
+const invSym = new Uint8Array(16);
+const conjMove = new Uint8Array(16 * 18);
+let FSclass, FSk, FSbase, exactDist, maskVisited, maskPrefix, maskTable, maskCompOf;
+const DELTA_TABLE = new Int8Array(27 * 3);
+for (let code = 0; code < 27; code++) {
+  DELTA_TABLE[code * 3] = ((code / 9) | 0) - 1;
+  DELTA_TABLE[code * 3 + 1] = (((code / 3) | 0) % 3) - 1;
+  DELTA_TABLE[code * 3 + 2] = (code % 3) - 1;
+}
+function popcount32(x) {
+  x -= (x >>> 1) & 0x55555555;
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+function maskRank(idx) {
+  const w = idx >> 5;
+  const bit = idx & 31;
+  return maskPrefix[w] + (bit !== 0 ? popcount32(maskVisited[w] & ((1 << bit) - 1)) : 0);
+}
+// The mask lookup is inlined in phase1DFS: the node's move m
+// corresponds to representative move conjMove[g * 18 + m], where g is
+// the symmetry mapping the BFS representative state to this node;
+// that move's mask delta is the node's exact distance change under m.
 {
   const sliceSym = new Uint16Array(16 * 495);
   const flipPerm = new Uint16Array(16 * 2048);
@@ -505,8 +541,9 @@ let FSclass, FSk, FSbase, exactDist;
       repTrans[c * 18 + m] = (FSbase[FSclass[j]] << 4) | FSk[j];
     }
   }
-  // Symmetry composition on the twist coordinate, for duplicate marking.
-  const compSym = new Uint8Array(256);
+  // Symmetry composition on the twist coordinate: compSym[a * 16 + b]
+  // is the symmetry that applies b first, then a. Used for duplicate
+  // marking and for conjugating move masks into a node's frame.
   for (let a = 0; a < 16; a++) for (let b = 0; b < 16; b++) {
     let found = 0;
     for (let c = 0; c < 16; c++) {
@@ -515,6 +552,23 @@ let FSclass, FSk, FSbase, exactDist;
       if (ok) { found = c; break; }
     }
     compSym[a * 16 + b] = found;
+  }
+  for (let a = 0; a < 16; a++) {
+    for (let b = 0; b < 16; b++) if (compSym[a * 16 + b] === 0 && compSym[b * 16 + a] === 0) { invSym[a] = b; break; }
+  }
+  // Move conjugation: conjMove[g * 18 + m] is the move m' with
+  // sym_g^-1 ( (sym_g C) after m ) = C after m' for every cube C, so a
+  // representative-frame mask delta for m' is the distance change of
+  // move m on the symmetrized state. Computed on the identity cube
+  // (the symmetry action fixes the solved cube).
+  const cubeEq = (a, b) => {
+    for (let i = 0; i < 8; i++) if (a.cp[i] !== b.cp[i] || a.co[i] !== b.co[i]) return false;
+    for (let i = 0; i < 12; i++) if (a.ep[i] !== b.ep[i] || a.eo[i] !== b.eo[i]) return false;
+    return true;
+  };
+  for (let g = 0; g < 16; g++) for (let m = 0; m < 18; m++) {
+    const x = symActionCube(applyMove(symActionCube(IDENTITY, g), MOVES18[m]), invSym[g]);
+    for (let m2 = 0; m2 < 18; m2++) if (cubeEq(MOVES18[m2], x)) { conjMove[g * 18 + m] = m2; break; }
   }
   const dupCompStart = new Int32Array(NCLASS + 1);
   const dupCompList = [];
@@ -539,36 +593,94 @@ let FSclass, FSk, FSbase, exactDist;
   let frontier = new Uint32Array(1024);
   frontier[0] = start;
   let flen = 1;
+  // Frontiers of levels 0..MASK_RADIUS and their move masks, in
+  // discovery order, scattered into rank order after the BFS.
+  const levelFrontiers = [frontier.slice(0, 1)];
+  const masksDisc = [];
+  let visitedMask = null;
+  // Frontier bitsets for the two previous levels (including duplicate
+  // indices): a neighbour of a level d-1 state has delta -1 when it
+  // lies in level d-2, 0 in level d-1, and +1 otherwise.
+  const fBufs = [new Uint32Array((N + 31) >> 5), new Uint32Array((N + 31) >> 5), new Uint32Array((N + 31) >> 5)];
+  fBufs[0][start >> 5] |= 1 << (start & 31);
   for (let d = 1; d <= EXACT_RADIUS; d++) {
     let next = new Uint32Array(Math.max(1024, flen * 6));
     let nlen = 0;
+    const fPrev2 = fBufs[(d + 1) % 3], fPrev1 = fBufs[(d + 2) % 3], fNext = fBufs[d % 3];
+    fNext.fill(0);
+    const recordMask = d - 1 <= MASK_RADIUS;
     for (let i = 0; i < flen; i++) {
       const idx = frontier[i];
       const cls = (idx / 2187) | 0, t = idx - cls * 2187;
       const cb = cls * 18, tb = t * 18;
+      let mask = 0;
       for (let m = 0; m < 18; m++) {
         const packed = repTrans[cb + m];
         const nidx = (packed >>> 4) + twistSym[(packed & 15) * 2187 + twistMove[tb + m]];
         const w = nidx >> 5, bit = 1 << (nidx & 31);
+        if (recordMask) {
+          const delta = (fPrev2[w] & bit) !== 0 ? -1 : ((fPrev1[w] & bit) !== 0 ? 0 : 1);
+          // Accumulate per-face delta code (5 bits per face): the code
+          // is (d0+1)*9 + (d1+1)*3 + (d2+1) over the face's 3 moves.
+          const face = (m / 3) | 0, pow = m % 3;
+          if (pow === 0) mask += (delta + 1) * 9 << (face * 5);
+          else if (pow === 1) mask += (delta + 1) * 3 << (face * 5);
+          else mask += (delta + 1) << (face * 5);
+        }
         if ((visited[w] & bit) === 0) {
           const ncls = (nidx / 2187) | 0, nt = nidx - ncls * 2187, nbase = FSbase[ncls];
           for (let ci = dupCompStart[ncls]; ci < dupCompStart[ncls + 1]; ci++) {
             const dup = nbase + twistSym[dupComps[ci] * 2187 + nt];
             visited[dup >> 5] |= 1 << (dup & 31);
+            fNext[dup >> 5] |= 1 << (dup & 31);
             exactDist[dup] = d;
           }
           if (nlen === next.length) { const g = new Uint32Array(next.length * 2); g.set(next); next = g; }
           next[nlen++] = nidx;
         }
       }
+      if (recordMask) masksDisc.push(mask);
     }
+    if (d === MASK_RADIUS) visitedMask = visited.slice();
+    if (d <= MASK_RADIUS) levelFrontiers.push(next.slice(0, nlen));
     frontier = next;
     flen = nlen;
+  }
+  // Rank structures over the radius-7 visited bitset: one prefix
+  // count per 32-bit word, so a rank lookup is one load plus one
+  // masked popcount.
+  maskVisited = visitedMask;
+  const WORDS = maskVisited.length;
+  maskPrefix = new Uint32Array(WORDS + 1);
+  let acc = 0;
+  for (let w = 0; w < WORDS; w++) {
+    maskPrefix[w] = acc;
+    acc += popcount32(maskVisited[w]);
+  }
+  maskPrefix[WORDS] = acc;
+  maskTable = new Uint32Array(acc);
+  maskCompOf = new Uint8Array(acc);
+  // Scatter each orbit's mask to every canonical duplicate index of
+  // the orbit, recording the duplicate transform for conjugation.
+  let mp = 0;
+  for (const lev of levelFrontiers) {
+    for (let i = 0; i < lev.length; i++) {
+      const idx = lev[i];
+      const cls = (idx / 2187) | 0, t = idx - cls * 2187;
+      const mask = masksDisc[mp++];
+      for (let ci = dupCompStart[cls]; ci < dupCompStart[cls + 1]; ci++) {
+        const comp = dupComps[ci];
+        const dup = FSbase[cls] + twistSym[comp * 2187 + t];
+        const r = maskRank(dup);
+        maskTable[r] = mask;
+        maskCompOf[r] = comp;
+      }
+    }
   }
 }
 // Phase-1 distance bound: exact within radius 8, else the projection
 // maximum raised to at least 9. `phase1HRefined` adds a 1-ply
-// lookahead for beyond-radius states (exact up to distance 10).
+// lookahead for beyond-radius states (exact up to distance 9).
 function phase1H(twist, flip, slice) {
   const j = flip * 495 + slice;
   const v = exactDist[FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + twist]];
@@ -597,9 +709,9 @@ const pruneEdgeSlicePerm = bfsPairPhase2(40320, 24, (() => {
 })(), slicePermMove);
 
 // Corner-permutation x slice PDB (18 moves): 40320 * 495 states.
-const cornerScaled495 = new Int32Array(40320 * 18);
+let cornerScaled495 = new Int32Array(40320 * 18);
 for (let i = 0; i < 40320 * 18; i++) cornerScaled495[i] = cornerMove[i] * 495;
-const distCornerSlice = (() => {
+let distCornerSlice = (() => {
   const N = 40320 * 495, WORDS = (N + 31) >> 5;
   const dist = new Uint8Array(N).fill(255);
   const visited = new Uint32Array(WORDS);
@@ -650,15 +762,24 @@ const distCornerSlice = (() => {
 // the whole cube because every solution ends in that state).
 const phase2LBcorner = new Uint8Array(40320);
 for (let cp = 0; cp < 40320; cp++) phase2LBcorner[cp] = distCornerSlice[cp * 495 + SOLVED_SLICE];
+// Combined corner bound: max of the corner/slice distance and the
+// phase-2 corner bound, one lookup instead of two in the search loop.
+const cornerBound = new Uint8Array(40320 * 495);
+for (let cp = 0; cp < 40320; cp++) {
+  const base = cp * 495, p2c = phase2LBcorner[cp];
+  for (let s = 0; s < 495; s++) { const v = distCornerSlice[base + s]; cornerBound[base + s] = v > p2c ? v : p2c; }
+}
+// The corner/slice PDB and its scaled move table are only needed to
+// build cornerBound; release them so the search runs with more of
+// the 512 MB budget in hand.
+distCornerSlice = null;
+cornerScaled495 = null;
 
 // Lower bound on the total remaining moves from a phase-1 state.
 function totalLB(twist, flip, slice, cp) {
-  let h = phase1H(twist, flip, slice);
-  const p2c = phase2LBcorner[cp];
-  if (p2c > h) h = p2c;
-  const cs = distCornerSlice[cp * 495 + slice];
-  if (cs > h) h = cs;
-  return h;
+  const h = phase1H(twist, flip, slice);
+  const cb = cornerBound[cp * 495 + slice];
+  return cb > h ? cb : h;
 }
 
 // ---------------------------------------------------------------------------
@@ -852,77 +973,98 @@ function startPhase2(d1, cp) {
 // Per-depth child buffers for phase1DFS (children are generated with their
 // bounds, pruned, sorted best-first, then recursed in that order).
 const p1Buf = [];
-for (let i = 0; i < 20; i++) p1Buf.push({ m: new Int8Array(18), t: new Int16Array(18), f: new Int16Array(18), s: new Int16Array(18), cp: new Uint16Array(18), h: new Uint8Array(18), b: new Uint8Array(18) });
-// Phase-1 transposition table: maps a phase-1 state (twist, flip, slice,
-// cornerPerm, prevFace, togo) to a proven lower bound on the REMAINING
-// moves (phase-1 remainder plus phase 2) needed from it. When a subtree
-// at depth d finishes exploring with incumbent bestLen B, no solution
-// shorter than B passes through it, so B - d is stored; a later visit
-// (another move order reaching the same state) prunes immediately when
-// depth + bound >= bestLen. Cleared per searchView call (keys are
-// view-relative coordinates).
-// Direct-mapped with interleaved entries (key lo, key hi with the
-// bound packed above bit 24, generation stamp): one slot per hash,
-// collisions overwrite (a stored bound is only ever applied after an
-// exact key match, so overwriting loses hits but never soundness).
-// The generation stamp clears the table per searchView in O(1).
-const TT_SIZE = 1 << 22;
-const ttEntries = new Uint32Array(TT_SIZE * 3);
-let ttGen = 0;
-function ttProbe(lo, hi) {
-  const h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
-  const slot = ((h ^ (h >>> 16)) & (TT_SIZE - 1)) * 3;
-  if (ttEntries[slot + 2] !== ttGen) return -1;
-  return ttEntries[slot] === lo && (ttEntries[slot + 1] & 0xffffff) === hi ? ttEntries[slot + 1] >>> 24 : -1;
-}
-function ttStore(lo, hi, v) {
-  const h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
-  const slot = ((h ^ (h >>> 16)) & (TT_SIZE - 1)) * 3;
-  ttEntries[slot] = lo;
-  ttEntries[slot + 1] = hi | (v << 24);
-  ttEntries[slot + 2] = ttGen;
-}
-function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1, bound) {
+for (let i = 0; i < 20; i++) p1Buf.push({ m: new Int8Array(18), t: new Int16Array(18), f: new Int16Array(18), s: new Int16Array(18), cp: new Uint16Array(18), h: new Uint8Array(18), b: new Uint8Array(18), key: new Uint16Array(18), ex: new Uint8Array(18) });
+// Per-depth decoded move-mask deltas (representative frame), decoded
+// once per mask node instead of per child.
+const maskDeltas = [];
+for (let i = 0; i < 20; i++) maskDeltas.push(new Int8Array(18));
+// A phase-1 transposition table was measured and removed: its hit
+// rate was about 1% of probes, and the hash plus random access into
+// a 48 MB table cost more time (and memory) than the pruned subtrees
+// saved. The exact distance table and move masks carry the pruning.
+function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1, bound, hExact) {
   if (--nodesLeft < 0) throw BUDGET_OUT;
   if (h1 > togo) return;
   if (depth + bound >= bestLen) return;
   if (togo === 0) {
-    if (h1 === 0 && (depth === 0 || !IN_P2[pathArr[depth - 1]])) startPhase2(depth, cp);
+    if (twist === 0 && flip === 0 && slice === SOLVED_SLICE && (depth === 0 || !IN_P2[pathArr[depth - 1]])) startPhase2(depth, cp);
     return;
-  }
-  let ttLo = 0, ttHi = 0;
-  if (depth >= 2) {
-    ttLo = (twist * 2048 + flip) * 495 + slice;
-    ttHi = cp * 119 + (prevFace + 1) * 17 + togo;
-    const tv = ttProbe(ttLo, ttHi);
-    if (tv >= 0 && depth + tv >= bestLen) return;
   }
   const tb = twist * 18, fb = flip * 18, sb = slice * 18, cb = cp * 18;
   const allowed = ALLOWED[prevFace + 1];
   const togo1 = togo - 1;
   const buf = p1Buf[depth];
   let n = 0;
-  for (let ai = 0; ai < allowed.length; ai++) {
+  if (hExact && h1 <= MASK_RADIUS) {
+    // Move-mask generation: child distance = h1 + delta(move), so no
+    // per-child bound lookups are needed beyond the corner bound. The
+    // mask lives in representative frame; conjMove maps this node's
+    // move m to the representative move with the same delta.
+    const mj = flip * 495 + slice;
+    const mkk = FSk[mj];
+    const mr = maskRank(FSbase[FSclass[mj]] + twistSym[mkk * 2187 + twist]);
+    const mask = maskTable[mr];
+    const conjBase = compSym[invSym[mkk] * 16 + maskCompOf[mr]] * 18;
+    const dlt = maskDeltas[depth];
+    for (let face = 0; face < 6; face++) {
+      const code3 = ((mask >> (face * 5)) & 31) * 3;
+      dlt[face * 3] = DELTA_TABLE[code3];
+      dlt[face * 3 + 1] = DELTA_TABLE[code3 + 1];
+      dlt[face * 3 + 2] = DELTA_TABLE[code3 + 2];
+    }
+    const maxDelta = togo - h1 - 1;
+    for (let ai = 0; ai < allowed.length; ai++) {
+      const m = allowed[ai];
+      const delta = dlt[conjMove[conjBase + m]];
+      if (delta > maxDelta) continue;
+      const ch1 = h1 + delta;
+      const nt = twistMove[tb + m], nf = flipMove[fb + m], ns = sliceMove[sb + m];
+      const ncp = cornerMove[cb + m];
+      const cbn0 = phase2LBcorner[ncp];
+      let cbnd = ch1 > cbn0 ? ch1 : cbn0;
+      if (depth + 1 + cbnd >= bestLen) continue;
+      const cbn = cornerBound[ncp * 495 + ns];
+      if (cbn > cbnd) { cbnd = cbn; if (depth + 1 + cbnd >= bestLen) continue; }
+      buf.m[n] = m; buf.t[n] = nt; buf.f[n] = nf; buf.s[n] = ns; buf.cp[n] = ncp; buf.h[n] = ch1; buf.b[n] = cbnd; buf.ex[n] = 1;
+      buf.key[n] = (cbnd * 32 + cbn) * 32 + n;
+      n++;
+    }
+  } else for (let ai = 0; ai < allowed.length; ai++) {
     const m = allowed[ai];
     const nt = twistMove[tb + m], nf = flipMove[fb + m], ns = sliceMove[sb + m];
-    // Projection maximum first (small cache-resident tables); the exact
-    // table (141 MB, random access) is only touched for survivors.
+    // Projection maximum first (small cache-resident tables), then the
+    // corner bound; the exact table (141 MB, random access) is only
+    // touched for children neither bound prunes, and skipped when the
+    // projection bound is at least 3 below the prune threshold (the
+    // exact distance exceeds the projection maximum by 4+ for well
+    // under 1% of states, so the weaker bound costs almost no tree).
     const pa = pruneTwistSlice[nt * 495 + ns], pb = pruneFlipSlice[nf * 495 + ns], pc = distTwistFlip[nt * 2048 + nf];
     let ch1 = pa > pb ? (pa > pc ? pa : pc) : (pb > pc ? pb : pc);
     if (ch1 > togo1) continue;
+    const ncp = cornerMove[cb + m];
+    const cbn0 = phase2LBcorner[ncp];
+    if (depth + 1 + (ch1 > cbn0 ? ch1 : cbn0) >= bestLen) continue;
+    const cbn = cornerBound[ncp * 495 + ns];
+    if (depth + 1 + (ch1 > cbn ? ch1 : cbn) >= bestLen) continue;
+    let cex = 0;
+    // The exact table is also read when the projection bound is at
+    // most MASK_RADIUS: knowing the child distance exactly lets the
+    // child generate its own children from a move mask.
+    if (togo1 - ch1 < 3 || ch1 <= MASK_RADIUS) {
     const j = nf * 495 + ns;
     const v = exactDist[FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + nt]];
     if (v !== 255) {
       ch1 = v;
+      cex = v <= MASK_RADIUS ? 1 : 0;
       if (ch1 > togo1) continue;
     } else {
       if (ch1 < EXACT_RADIUS + 1) ch1 = EXACT_RADIUS + 1;
       if (ch1 > togo1) continue;
-      if (togo1 <= 11) {
+      if (togo1 <= 9) {
         // Beyond the exact radius: refine with a 1-ply lookahead over
         // the moves the search may legally play next (the minimum
-        // grandchild bound plus one). Only worth its cost when the
-        // refined bound can still prune (togo1 <= 11).
+        // grandchild bound plus one). The refined bound is at most 10,
+        // so it can only prune when togo1 <= 9.
         let best = 99;
         const ntb = nt * 18, nfb = nf * 18, nsb = ns * 18;
         const allowed2 = ALLOWED[MOVE_FACE[m] + 1];
@@ -941,33 +1083,32 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1, bound) {
         if (ch1 > togo1) continue;
       }
     }
-    const ncp = cornerMove[cb + m];
-    const ncs = distCornerSlice[ncp * 495 + ns];
-    const np2c = phase2LBcorner[ncp];
-    let cbnd = ch1 > np2c ? ch1 : np2c;
-    if (ncs > cbnd) cbnd = ncs;
+    }
+    const cbnd = ch1 > cbn ? ch1 : cbn;
     if (depth + 1 + cbnd >= bestLen) continue;
-    buf.m[n] = m; buf.t[n] = nt; buf.f[n] = nf; buf.s[n] = ns; buf.cp[n] = ncp; buf.h[n] = ch1; buf.b[n] = cbnd;
+    buf.m[n] = m; buf.t[n] = nt; buf.f[n] = nf; buf.s[n] = ns; buf.cp[n] = ncp; buf.h[n] = ch1; buf.b[n] = cbnd; buf.ex[n] = cex;
+    buf.key[n] = (cbnd * 32 + cbn) * 32 + n;
     n++;
   }
-  // Insertion sort children by bound, ties by move index (deterministic):
-  // diving into the most promising child first finds short phase-2
-  // finishes early, which tightens bestLen and prunes the rest.
-  for (let i = 1; i < n; i++) {
-    const m = buf.m[i], t = buf.t[i], f = buf.f[i], s = buf.s[i], c = buf.cp[i], h = buf.h[i], b = buf.b[i];
+  // Insertion sort packed child keys (bound, then corner bound, then
+  // index): diving into the most promising child first finds short
+  // phase-2 finishes early, which tightens bestLen and prunes the
+  // rest; the corner-bound tie-break prefers children whose corner
+  // permutation is cheapest to finish. Near
+  // the leaves (togo <= 4) the subtree is tiny and ordering cannot
+  // matter, so the sort is skipped there.
+  if (togo > 4) for (let i = 1; i < n; i++) {
+    const key = buf.key[i];
     let j = i - 1;
-    while (j >= 0 && (buf.b[j] > b || (buf.b[j] === b && buf.m[j] > m))) {
-      buf.m[j + 1] = buf.m[j]; buf.t[j + 1] = buf.t[j]; buf.f[j + 1] = buf.f[j]; buf.s[j + 1] = buf.s[j]; buf.cp[j + 1] = buf.cp[j]; buf.h[j + 1] = buf.h[j]; buf.b[j + 1] = buf.b[j];
-      j--;
-    }
-    buf.m[j + 1] = m; buf.t[j + 1] = t; buf.f[j + 1] = f; buf.s[j + 1] = s; buf.cp[j + 1] = c; buf.h[j + 1] = h; buf.b[j + 1] = b;
+    while (j >= 0 && buf.key[j] > key) { buf.key[j + 1] = buf.key[j]; j--; }
+    buf.key[j + 1] = key;
   }
   for (let i = 0; i < n; i++) {
-    if (depth + 1 + buf.b[i] >= bestLen) continue;
-    pathArr[depth] = buf.m[i];
-    phase1DFS(buf.t[i], buf.f[i], buf.s[i], buf.cp[i], depth + 1, togo1, MOVE_FACE[buf.m[i]], buf.h[i], buf.b[i]);
+    const ci = buf.key[i] & 31;
+    if (depth + 1 + buf.b[ci] >= bestLen) continue;
+    pathArr[depth] = buf.m[ci];
+    phase1DFS(buf.t[ci], buf.f[ci], buf.s[ci], buf.cp[ci], depth + 1, togo1, MOVE_FACE[buf.m[ci]], buf.h[ci], buf.b[ci], buf.ex[ci] === 1);
   }
-  if (depth >= 2 && bestLen !== Infinity) ttStore(ttLo, ttHi, bestLen - depth);
 }
 // Run phase-1 rounds d1From..d1To on one cube view with a node budget.
 // Returns the next uncompleted round, the cost of the last completed
@@ -977,8 +1118,10 @@ function searchView(cube, budget, d1From, d1To, cache) {
   ep0Ref = Int8Array.from(cube.ep);
   const d1min = phase1HRefined(twist, flip, slice);
   const rootBound = Math.max(d1min, totalLB(twist, flip, slice, cp));
+  const rootJ = flip * 495 + slice;
+  const rootV = exactDist[FSbase[FSclass[rootJ]] + twistSym[FSk[rootJ] * 2187 + twist]];
+  const rootExact = rootV !== 255 && rootV <= MASK_RADIUS;
   phase2Cache = cache;
-  ttGen++;
   nodesLeft = budget;
   let d1 = Math.max(d1From, d1min);
   let lastCost = 0;
@@ -986,7 +1129,7 @@ function searchView(cube, budget, d1From, d1To, cache) {
   try {
     for (; d1 <= d1To && d1 < bestLen && d1 <= 16; d1++) {
       const before = nodesLeft;
-      phase1DFS(twist, flip, slice, cp, 0, d1, -1, d1min, rootBound);
+      phase1DFS(twist, flip, slice, cp, 0, d1, -1, d1min, rootBound, rootExact);
       lastCost = before - nodesLeft;
       if (bestLen <= FULL_POINTS_MOVES) { d1++; break; }
     }
@@ -1077,7 +1220,7 @@ for (let i = 0; i < ids.length; i++) {
   let facelets = '';
   try { facelets = readFileSync(`${inputDir}/${id}/cube.txt`, 'utf8').trim(); } catch { facelets = ''; }
   const rec = { id, facelets, cube: null, bestLen: Infinity, bestMoves: null, rootLB: 0, viewStates: [] };
-  for (let v = 0; v < VIEWS.length; v++) rec.viewStates.push({ nextD1: 0, lastCost: 0, exhausted: false, cache: new Map(), failEst: 0 });
+  for (let v = 0; v < VIEWS.length; v++) rec.viewStates.push({ nextD1: 0, lastCost: 0, exhausted: false, cache: new Map(), failEst: 0, hot: false, capMark: 0 });
   if (/^[URFDLB]{54}$/.test(facelets)) {
     rec.cube = cubeFromFacelets(facelets);
     if (rec.cube !== null) {
@@ -1106,7 +1249,8 @@ for (let i = 0; i < ids.length; i++) {
 function improvable(rec) {
   return rec.cube !== null && rec.bestLen > Math.max(FULL_POINTS_MOVES, rec.rootLB);
 }
-function pickRound(maxD1, minBest, exactD1) {
+let capSeq = 0;
+function pickRound(maxD1, minBest, exactD1, capMarkSeq = 0) {
   let pick = null, pickEst = Infinity;
   for (const id of ids) {
     const rec = records.get(id);
@@ -1115,6 +1259,7 @@ function pickRound(maxD1, minBest, exactD1) {
       const vs = rec.viewStates[v];
       if (vs.exhausted || vs.nextD1 > maxD1 || vs.nextD1 >= rec.bestLen || vs.nextD1 > 16) continue;
       if (exactD1 && vs.nextD1 !== maxD1) continue;
+      if (capMarkSeq > 0 && vs.capMark === capMarkSeq) continue;
       const est = vs.failEst > 0 ? vs.failEst : (vs.lastCost > 0 ? vs.lastCost * 12 : 2000000);
       if (est < pickEst) { pickEst = est; pick = { rec, v }; }
     }
@@ -1136,11 +1281,124 @@ function runStage(maxD1, minBest, reserve, exactD1) {
     else vs.failEst = 0;
   }
 }
+// Direct d1 = 14 rounds for views whose d1 = 13 round has not run:
+// the d1 = 14 tree contains the d1 = 13 leaves' subtrees only through
+// longer decompositions, so this trades away d1 = 13 decompositions
+// (measured to produce no improvement for best-19 cubes) for the
+// saved d1 = 13 round cost.
+function runSkipStage(minBest, reserve) {
+  while (pool > reserve) {
+    let pick = null, pickEst = Infinity;
+    for (const id of ids) {
+      const rec = records.get(id);
+      if (!improvable(rec) || rec.bestLen < minBest) continue;
+      for (let v = 0; v < VIEWS.length; v++) {
+        const vs = rec.viewStates[v];
+        if (vs.exhausted || vs.nextD1 !== 13 || vs.nextD1 >= rec.bestLen) continue;
+        const est = vs.failEst > 0 ? vs.failEst : (vs.lastCost > 0 ? vs.lastCost * 120 : 4000000);
+        if (est < pickEst) { pickEst = est; pick = { rec, v }; }
+      }
+    }
+    if (pick === null) break;
+    const budget = Math.min(pool - reserve, Math.max(Math.floor(pickEst * 1.6), 2000000));
+    if (budget <= 0) break;
+    const vs = pick.rec.viewStates[pick.v];
+    vs.nextD1 = 14;
+    const r = runView(pick.rec, pick.v, budget, 14);
+    pool -= r.used;
+    if (!r.exhausted && vs.nextD1 === 14) vs.failEst = Math.max(r.used * 2, 2000000);
+    else vs.failEst = 0;
+  }
+}
+// Capped stage: every picked round gets at most `cap` nodes. Deep
+// rounds find their improving leaves early (best-first order), so a
+// capped pass over all views captures most improvements for a
+// fraction of the completion cost; views that improved are then
+// completed first by the following uncapped stage.
+function runStageCap(maxD1, minBest, reserve, exactD1, cap) {
+  const seq = ++capSeq;
+  while (pool > reserve) {
+    const found = pickRound(maxD1, minBest, exactD1, seq);
+    if (found === null) break;
+    const { pick, pickEst } = found;
+    const budget = Math.min(pool - reserve, cap);
+    if (budget <= 0) break;
+    const vs = pick.rec.viewStates[pick.v];
+    vs.capMark = seq;
+    const d1Before = vs.nextD1;
+    const bestBefore = pick.rec.bestLen;
+    const r = runView(pick.rec, pick.v, budget, d1Before === 0 ? 11 : d1Before);
+    pool -= r.used;
+    if (!r.exhausted && vs.nextD1 === d1Before) {
+      if (pick.rec.bestLen < bestBefore) { vs.hot = true; vs.failEst = 1000000; }
+      else vs.failEst = Math.max(pickEst * 2, cap * 2);
+    } else vs.failEst = 0;
+  }
+}
+function runSkipStageCap(minBest, reserve, cap) {
+  while (pool > reserve) {
+    let pick = null, pickEst = Infinity;
+    for (const id of ids) {
+      const rec = records.get(id);
+      if (!improvable(rec) || rec.bestLen < minBest) continue;
+      for (let v = 0; v < VIEWS.length; v++) {
+        const vs = rec.viewStates[v];
+        if (vs.exhausted || vs.nextD1 !== 13 || vs.nextD1 >= rec.bestLen) continue;
+        const est = vs.failEst > 0 ? vs.failEst : (vs.lastCost > 0 ? vs.lastCost * 120 : 4000000);
+        if (est < pickEst) { pickEst = est; pick = { rec, v }; }
+      }
+    }
+    if (pick === null) break;
+    const budget = Math.min(pool - reserve, cap);
+    if (budget <= 0) break;
+    const vs = pick.rec.viewStates[pick.v];
+    const bestBefore = pick.rec.bestLen;
+    vs.nextD1 = 14;
+    const r = runView(pick.rec, pick.v, budget, 14);
+    pool -= r.used;
+    if (!r.exhausted && vs.nextD1 === 14) {
+      if (pick.rec.bestLen < bestBefore) { vs.hot = true; vs.failEst = 1000000; }
+      else vs.failEst = Math.max(pickEst * 2, cap * 2);
+    } else vs.failEst = 0;
+  }
+}
+// Complete rounds that improved during a capped pass: with the
+// tighter incumbent the completion is cheaper, and it unlocks the
+// next depth for a view already known to produce gains.
+function runHotStage(maxD1, reserve) {
+  while (pool > reserve) {
+    let pick = null, pickEst = Infinity;
+    for (const id of ids) {
+      const rec = records.get(id);
+      if (!improvable(rec)) continue;
+      for (let v = 0; v < VIEWS.length; v++) {
+        const vs = rec.viewStates[v];
+        if (!vs.hot || vs.exhausted || vs.nextD1 !== maxD1 || vs.nextD1 >= rec.bestLen) continue;
+        const est = vs.failEst > 0 ? vs.failEst : 1000000;
+        if (est < pickEst) { pickEst = est; pick = { rec, v }; }
+      }
+    }
+    if (pick === null) break;
+    const budget = Math.min(pool - reserve, Math.max(Math.floor(pickEst * 1.6), 2000000));
+    if (budget <= 0) break;
+    const vs = pick.rec.viewStates[pick.v];
+    const r = runView(pick.rec, pick.v, budget, maxD1);
+    pool -= r.used;
+    if (!r.exhausted && vs.nextD1 === maxD1) vs.failEst = pickEst * 2;
+    else { vs.hot = false; vs.failEst = 0; }
+  }
+}
 runStage(12, 0, 0, false);
-runStage(13, 20, 0, false);
+runStageCap(13, 20, 0, false, 300000);
+runHotStage(13, 0);
+runSkipStageCap(19, 0, 350000);
+runStageCap(14, 19, 0, true, 400000);
+runHotStage(14, 0);
 runStage(14, 20, 0, true);
-runStage(13, 0, 0, false);
 runStage(14, 0, 0, true);
+runStage(13, 0, 0, false);
+runStageCap(15, 19, 0, true, 1500000);
+runStage(15, 19, 0, true);
 runStage(15, 0, 0, true);
 runStage(16, 0, 0, true);
 // Fallback: any cube still without a solution gets a long view-0 search.

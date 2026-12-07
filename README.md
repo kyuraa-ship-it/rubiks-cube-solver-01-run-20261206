@@ -10,23 +10,27 @@ A deterministic Rubik's Cube solver built for make.fun's "Build the best Rubik's
 - Phase 1 runs iterative deepening on the phase-1 length (rounds up to 16)
   over lean coordinates (twist, flip, slice, corner permutation). Pruning
   combines the twist/slice, flip/slice and twist/flip projection distances
-  with the exact phase-1 distance inside radius 8 of the subgroup (a
-  symmetry-reduced BFS table over the 16 UD-axis symmetries), a 1-ply
-  lookahead refinement for shallow states, corner lower bounds for the
-  total length, and a transposition table of proven remaining-move bounds.
-  Children are ordered by their bound so promising lines dive first.
+  with the exact phase-1 distance inside radius 8 of the subgroup: a
+  symmetry-reduced BFS over the 16 UD-axis symmetries (min2phase-style,
+  64,430 (flip, slice) classes, about 141M one-byte entries), plus a 1-ply
+  lookahead refinement beyond that radius and a corner lower bound for
+  the total length. Within radius 7 the BFS also records a move mask per
+  symmetry orbit (how the exact distance changes under each move), so
+  deep nodes generate children from the mask alone, conjugated into the
+  node's own frame.
 - At subgroup states the edge permutation is reconstructed by replaying
   the phase-1 path, and phase 2 finishes with an optimal branch-and-bound
   search pruned by corner/slice-permutation and edge/slice-permutation
-  pattern databases, seeded by a greedy first-solution dive and memoized
-  per view.
+  pattern databases, with a per-view memo of finished subgroup states.
 - Six views (three subgroup axes, each also inverted) are searched per
-  cube. A node pool is allocated in stages by phase-1 depth: shallow
-  rounds run everywhere first, then deeper rounds for the cubes that need
-  them most, so the measured best solution is the last one standing.
-  Solutions are written incrementally as they improve.
+  cube. A node pool is allocated in stages by phase-1 depth. Deep rounds
+  first run as capped passes over every view (improving leaves are found
+  early under best-first ordering), then rounds that improved are
+  completed, then remaining rounds run cheapest-first.
 - Work is budgeted by node count (30M nodes), never by wall clock, so two
-  runs of the program produce byte-identical output.
+  runs of the program produce byte-identical output. Solutions are
+  written as soon as they improve, so a wall-clock kill still leaves a
+  complete, valid output set.
 
 ## Running
 
@@ -36,14 +40,13 @@ moves). `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` override the paths.
 
 ## Measured results
 
-- Practice set (kit checker): score 712,089 / 1,000,000, all 10 cubes
-  solved in 16-20 moves (189 total against par 150), about 45 seconds of
-  CPU including table generation on a shared 1.5-vCPU VM, peak memory
-  about 413 MB.
-- Fuzz: 210 instances (200 fast-check scrambles of 18-25 moves, seed
-  20261207, plus 10 edge cases: solved cube, one/two moves out, same-face
-  repeats, 100-move scramble), run in grader-sized batches of 10: all
-  solved and replay-verified with the kit cube model, average 15.94
-  moves, worst 20.
+- Practice set (kit checker): score 743,334 / 1,000,000, all 10 cubes
+  solved in 16-20 moves (183 total against par 150), about 42 seconds of
+  CPU including table generation, peak memory about 450 MB.
+- Fuzz: 200 fast-check scrambles (18-25 moves, seed 20261208) plus 10
+  edge cases, all solved and replay-verified with the kit cube model:
+  210/210, average 16.15 moves, max 20. Three further kit-generator
+  batches (seeds sha256 of "rubiks-round2-seed-1..3") scored 717,154 /
+  760,707 / 714,641 with the kit checker, 10/10 solved each.
 - Determinism: two runs from different working directories produce
   byte-identical `solution.txt` files (verified with diff/sha256).
