@@ -21,7 +21,7 @@ A deterministic Rubik's Cube solver built for make.fun's "Build the best Rubik's
   cube. A node pool is allocated in stages by phase-1 depth: shallow
   rounds run everywhere first, deep rounds where they are cheapest, so
   the measured best solution is the last one standing.
-- Work is budgeted by node count (26M nodes), never by wall clock, so two
+- Work is budgeted by node count (18M nodes), never by wall clock, so two
   runs of the program produce byte-identical output.
 
 ## Running
@@ -33,10 +33,10 @@ moves). `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR` override the paths.
 ## Measured results
 
 - Practice set (kit checker): score 712,089 / 1,000,000, all 10 cubes
-  solved in 16-20 moves (189 total against par 150), about 28 seconds of
+  solved in 16-20 moves (189 total against par 150), about 24 seconds of
   CPU including table generation, peak memory about 390 MB.
 - Fuzz: 100 seeded random scrambles (10 batches of 10, generated with the
   kit generator, seeds 20261207-20261216) all solved and replay-verified
-  with the kit checker: average 18.91 moves, average score 704,416.
+  with the kit checker: average 18.71 moves, average score 714,477.
 - Determinism: two runs from different working directories produce
   byte-identical `solution.txt` files (verified with diff/sha256).
