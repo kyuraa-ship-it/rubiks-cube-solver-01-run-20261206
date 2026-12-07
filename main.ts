@@ -2,13 +2,17 @@
 //
 // Method: Kociemba's two-phase search. Phase 1 runs iterative deepening
 // on the phase-1 length over lean coordinates (twist, flip, slice,
-// cornerPerm), pruned by the twist/slice and flip/slice projection
-// distances and a corner lower bound; children are ordered by phase-1
-// distance. At subgroup states the edge permutation is reconstructed by
-// replaying the path and phase 2 finishes optimally inside the subgroup
-// with a branch-and-bound search pruned by corner/slicePerm and
-// edge/slicePerm pattern databases. Six views (three subgroup axes, each
-// also inverted) are tried per cube. Work is budgeted by node count only,
+// cornerPerm), pruned by the exact phase-1 distance within radius 8 of
+// the subgroup (a symmetry-reduced BFS table over the 16 UD-axis
+// symmetries, min2phase-style), the twist/slice, flip/slice and
+// twist/flip projection distances beyond that radius, a 1-ply lookahead
+// refinement for shallow states, and corner lower bounds; children are
+// ordered by their bound. At subgroup states the edge permutation is
+// reconstructed by replaying the path and phase 2 finishes inside the
+// subgroup with a branch-and-bound search pruned by corner/slicePerm
+// and edge/slicePerm pattern databases (a greedy first-solution dive
+// seeds the incumbent). Six views (three subgroup axes, each also
+// inverted) are tried per cube. Work is budgeted by node count only,
 // never by wall clock, so two runs produce byte-identical output.
 import { readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 
@@ -83,6 +87,20 @@ function cubeFromFacelets(s) {
     if (!found) return null;
   }
   return { cp, co, ep, eo };
+}
+function faceletsFromCube(c) {
+  const out = new Array(54);
+  for (let f = 0; f < 6; f++) out[f * 9 + 4] = FACE_LETTERS[f];
+  for (let i = 0; i < 8; i++) {
+    const fl = CORNER_FACELET[i], col = CORNER_COLOR[c.cp[i]], o = c.co[i];
+    for (let k = 0; k < 3; k++) out[fl[k]] = FACE_LETTERS[col[(3 - o + k) % 3]];
+  }
+  for (let i = 0; i < 12; i++) {
+    const fl = EDGE_FACELET[i], col = EDGE_COLOR[c.ep[i]], o = c.eo[i];
+    out[fl[0]] = FACE_LETTERS[col[o]];
+    out[fl[1]] = FACE_LETTERS[col[1 - o]];
+  }
+  return out.join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +188,53 @@ function invertMoves(moves) {
     out.push(MOVE_FACE[m] * 3 + (p === 1 ? 1 : 2 - p));
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// The 16 symmetries preserving the UD axis (rotations and reflections
+// mapping the y axis to itself), used to symmetry-reduce the exact
+// phase-1 distance table. A symmetry acts on a cube by permuting
+// facelets spatially and relabeling colours so the centres stay fixed;
+// this is a group automorphism preserving the subgroup, so phase-1
+// distances are invariant under it. Twist and slice transform by
+// coordinate alone; flip transforms by (flip, slice) jointly, because
+// axis-swapping symmetries exchange the F/B and R/L reference axes for
+// edges whose cubie type and position type differ.
+// ---------------------------------------------------------------------------
+const NORMALS = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+const EDGE_POS = [[1, 1, 0], [0, 1, 1], [-1, 1, 0], [0, 1, -1], [1, -1, 0], [0, -1, 1], [-1, -1, 0], [0, -1, -1], [1, 0, 1], [-1, 0, 1], [-1, 0, -1], [1, 0, -1]];
+const SYM_MATS = [];
+for (const sy of [1, -1]) {
+  const d4 = [
+    (x, z) => [x, z], (x, z) => [z, -x], (x, z) => [-x, -z], (x, z) => [-z, x],
+    (x, z) => [-x, z], (x, z) => [x, -z], (x, z) => [z, x], (x, z) => [-z, -x],
+  ];
+  for (const g of d4) SYM_MATS.push((v) => { const [nx, nz] = g(v[0], v[2]); return [nx, sy * v[1], nz]; });
+}
+const SYMS = SYM_MATS.map((M) => {
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) perm[i] = geomIndex(M(GEOM[i].p), M(GEOM[i].n));
+  const faceMap = new Array(6);
+  for (let f = 0; f < 6; f++) for (let g = 0; g < 6; g++) {
+    const rn = M(NORMALS[g]);
+    if (rn[0] === NORMALS[f][0] && rn[1] === NORMALS[f][1] && rn[2] === NORMALS[f][2]) faceMap[f] = g;
+  }
+  const relabel = new Array(6);
+  for (let f = 0; f < 6; f++) relabel[faceMap[f]] = f;
+  const sigma = new Array(12);
+  for (let q = 0; q < 12; q++) {
+    const p = M(EDGE_POS[q]);
+    for (let i = 0; i < 12; i++) if (EDGE_POS[i][0] === p[0] && EDGE_POS[i][1] === p[1] && EDGE_POS[i][2] === p[2]) sigma[q] = i;
+  }
+  const axisSwap = M([0, 0, 1])[0] !== 0 ? 1 : 0;
+  return { perm, relabel, sigma, axisSwap };
+});
+function symActionCube(C, k) {
+  const s = faceletsFromCube(C);
+  const { perm, relabel } = SYMS[k];
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[perm[i]] = FACE_LETTERS[relabel[FACE_LETTERS.indexOf(s[i])]];
+  return cubeFromFacelets(out.join(''));
 }
 
 // ---------------------------------------------------------------------------
@@ -352,59 +417,178 @@ const pruneTwistSlice = bfsPair(2187, 495, 0, SOLVED_SLICE, twistMove, sliceMove
 const pruneFlipSlice = bfsPair(2048, 495, 0, SOLVED_SLICE, flipMove, sliceMove);
 const distTwistFlip = bfsPair(2187, 2048, 0, 0, twistMove, flipMove);
 const pruneCornerSlicePerm = bfsPairPhase2(40320, 24, cornerMove, slicePermMove);
-// Exact phase-1 distance within radius 7 of the subgroup, by BFS over
-// (twist, flip, slice) states in an open-addressing hash table (key and
-// distance interleaved). A state absent from the table has exact
-// distance at least 8, which also strengthens the bound.
-const EXACT_RADIUS = 7;
-const EXACT_SIZE = 1 << 25;
-const exactKeys = new Uint32Array(EXACT_SIZE).fill(0xffffffff);
-const exactDist = new Uint8Array(EXACT_SIZE);
-function exactInsert(key, d) {
-  let h = (Math.imul(key, 2654435761) >>> 7);
-  while (true) {
-    const slot = h & (EXACT_SIZE - 1);
-    if (exactKeys[slot] === 0xffffffff) { exactKeys[slot] = key; exactDist[slot] = d; return true; }
-    if (exactKeys[slot] === key) return false;
-    h++;
-  }
-}
-function exactLookup(key) {
-  let h = (Math.imul(key, 2654435761) >>> 7);
-  while (true) {
-    const slot = h & (EXACT_SIZE - 1);
-    const k = exactKeys[slot];
-    if (k === 0xffffffff) return -1;
-    if (k === key) return exactDist[slot];
-    h++;
-  }
-}
+// Exact phase-1 distance within radius 8 of the subgroup, symmetry-
+// reduced by the 16 UD-axis symmetries (min2phase-style). The (flip,
+// slice) pair is canonicalized jointly into 64,430 symmetry classes;
+// the table is indexed by class * 2187 + symmetrized twist (about
+// 141M entries, one byte each) and built by BFS over class
+// representatives. A state absent from the table (value 255) has
+// exact distance at least 9. Canonicalization can map one orbit to
+// several indices when a symmetry stabilizes the (flip, slice) pair;
+// the BFS marks every duplicate index of an orbit with the same
+// distance, so lookup by canonical index is exact.
+const EXACT_RADIUS = 8;
+const twistSym = new Uint16Array(16 * 2187);
+let FSclass, FSk, FSbase, exactDist;
 {
-  exactInsert(SOLVED_SLICE, 0);
-  let frontier = new Uint32Array(1 << 16);
-  let frontierLen = 1;
-  frontier[0] = SOLVED_SLICE;
+  const sliceSym = new Uint16Array(16 * 495);
+  const flipPerm = new Uint16Array(16 * 2048);
+  const flipMask = new Uint16Array(16 * 495);
+  const repCube = { cp: new Array(8), co: new Array(8), ep: new Array(12), eo: new Array(12) };
+  for (let k = 0; k < 16; k++) {
+    for (let t = 0; t < 2187; t++) {
+      setIdentity(repCube);
+      let sum = 0;
+      for (let i = 0; i < 7; i++) { repCube.co[i] = ((t / POW3[6 - i]) | 0) % 3; sum += repCube.co[i]; }
+      repCube.co[7] = (3 - (sum % 3)) % 3;
+      twistSym[k * 2187 + t] = twistOf(symActionCube(repCube, k).co);
+    }
+    for (let s = 0; s < 495; s++) {
+      setIdentity(repCube);
+      let p3 = 11; while (BINOM[p3][4] > s) p3--; let r = s - BINOM[p3][4];
+      let p2 = p3 - 1; while (BINOM[p2][3] > r) p2--; r -= BINOM[p2][3];
+      let p1 = p2 - 1; while (BINOM[p1][2] > r) p1--; r -= BINOM[p1][2];
+      const pos = [r, p1, p2, p3];
+      let ud = 0, sl = 8;
+      for (let i = 0; i < 12; i++) repCube.ep[i] = pos.includes(i) ? sl++ : ud++;
+      sliceSym[k * 495 + s] = sliceOf(symActionCube(repCube, k).ep);
+      const { sigma, axisSwap } = SYMS[k];
+      const sigInv = new Array(12);
+      for (let q = 0; q < 12; q++) sigInv[sigma[q]] = q;
+      const m = new Array(12).fill(0);
+      if (axisSwap) for (let p = 0; p < 12; p++) { const q = sigInv[p]; if (pos.includes(q) !== (q >= 8)) m[p] = 1; }
+      flipMask[k * 495 + s] = flipOf(m);
+    }
+    const { sigma } = SYMS[k];
+    const sigInv = new Array(12);
+    for (let q = 0; q < 12; q++) sigInv[sigma[q]] = q;
+    for (let f = 0; f < 2048; f++) {
+      const eo = new Array(12); let sum = 0;
+      for (let i = 0; i < 11; i++) { eo[i] = (f >> (10 - i)) & 1; sum += eo[i]; }
+      eo[11] = sum & 1;
+      const eo2 = new Array(12);
+      for (let p = 0; p < 12; p++) eo2[p] = eo[sigInv[p]];
+      flipPerm[k * 2048 + f] = flipOf(eo2);
+    }
+  }
+  const pairSymF = (k, f, s) => flipPerm[k * 2048 + f] ^ flipMask[k * 495 + s];
+  FSclass = new Int32Array(2048 * 495).fill(-1);
+  FSk = new Uint8Array(2048 * 495);
+  const repF = [], repS = [];
+  for (let f = 0; f < 2048; f++) for (let s = 0; s < 495; s++) {
+    const idx = f * 495 + s;
+    if (FSclass[idx] >= 0) continue;
+    let bf = Infinity, bs = Infinity;
+    for (let k = 0; k < 16; k++) {
+      const ff = pairSymF(k, f, s), ss = sliceSym[k * 495 + s];
+      if (ff < bf || (ff === bf && ss < bs)) { bf = ff; bs = ss; }
+    }
+    const cls = repF.length; repF.push(bf); repS.push(bs);
+    for (let k = 0; k < 16; k++) {
+      const ff = pairSymF(k, f, s), ss = sliceSym[k * 495 + s];
+      const j = ff * 495 + ss;
+      if (FSclass[j] >= 0) continue;
+      let kk = 0;
+      for (let k2 = 0; k2 < 16; k2++) if (pairSymF(k2, ff, ss) === bf && sliceSym[k2 * 495 + ss] === bs) { kk = k2; break; }
+      FSclass[j] = cls; FSk[j] = kk;
+    }
+  }
+  const NCLASS = repF.length;
+  FSbase = new Int32Array(NCLASS);
+  for (let c = 0; c < NCLASS; c++) FSbase[c] = c * 2187;
+  // Representative transitions packed as (classBase << 4) | k.
+  const repTrans = new Uint32Array(NCLASS * 18);
+  for (let c = 0; c < NCLASS; c++) {
+    const fb = repF[c] * 18, sb = repS[c] * 18;
+    for (let m = 0; m < 18; m++) {
+      const j = flipMove[fb + m] * 495 + sliceMove[sb + m];
+      repTrans[c * 18 + m] = (FSbase[FSclass[j]] << 4) | FSk[j];
+    }
+  }
+  // Symmetry composition on the twist coordinate, for duplicate marking.
+  const compSym = new Uint8Array(256);
+  for (let a = 0; a < 16; a++) for (let b = 0; b < 16; b++) {
+    let found = 0;
+    for (let c = 0; c < 16; c++) {
+      let ok = true;
+      for (let t = 0; t < 2187; t++) if (twistSym[a * 2187 + twistSym[b * 2187 + t]] !== twistSym[c * 2187 + t]) { ok = false; break; }
+      if (ok) { found = c; break; }
+    }
+    compSym[a * 16 + b] = found;
+  }
+  const dupCompStart = new Int32Array(NCLASS + 1);
+  const dupCompList = [];
+  for (let cls = 0; cls < NCLASS; cls++) {
+    dupCompStart[cls] = dupCompList.length;
+    const seen = new Set();
+    for (let k = 0; k < 16; k++) {
+      const fk = pairSymF(k, repF[cls], repS[cls]), sk = sliceSym[k * 495 + repS[cls]];
+      const comp = compSym[FSk[fk * 495 + sk] * 16 + k];
+      if (!seen.has(comp)) { seen.add(comp); dupCompList.push(comp); }
+    }
+  }
+  dupCompStart[NCLASS] = dupCompList.length;
+  const dupComps = Uint8Array.from(dupCompList);
+  const N = NCLASS * 2187;
+  exactDist = new Uint8Array(N).fill(255);
+  const visited = new Uint32Array((N + 31) >> 5);
+  const startJ = 0 * 495 + SOLVED_SLICE;
+  const start = FSbase[FSclass[startJ]] + twistSym[FSk[startJ] * 2187 + 0];
+  exactDist[start] = 0;
+  visited[start >> 5] |= 1 << (start & 31);
+  let frontier = new Uint32Array(1024);
+  frontier[0] = start;
+  let flen = 1;
   for (let d = 1; d <= EXACT_RADIUS; d++) {
-    let next = new Uint32Array(Math.max(1 << 16, frontierLen * 12));
-    let nextLen = 0;
-    for (let fi = 0; fi < frontierLen; fi++) {
-      const key = frontier[fi];
-      const s = key % 495;
-      const tmp = (key / 495) | 0;
-      const f = tmp % 2048;
-      const t = (tmp / 2048) | 0;
-      const tb = t * 18, fb = f * 18, sb = s * 18;
+    let next = new Uint32Array(Math.max(1024, flen * 6));
+    let nlen = 0;
+    for (let i = 0; i < flen; i++) {
+      const idx = frontier[i];
+      const cls = (idx / 2187) | 0, t = idx - cls * 2187;
+      const cb = cls * 18, tb = t * 18;
       for (let m = 0; m < 18; m++) {
-        const nk = (twistMove[tb + m] * 2048 + flipMove[fb + m]) * 495 + sliceMove[sb + m];
-        if (exactInsert(nk, d)) {
-          if (nextLen === next.length) { const grown = new Uint32Array(next.length * 2); grown.set(next); next = grown; }
-          next[nextLen++] = nk;
+        const packed = repTrans[cb + m];
+        const nidx = (packed >>> 4) + twistSym[(packed & 15) * 2187 + twistMove[tb + m]];
+        const w = nidx >> 5, bit = 1 << (nidx & 31);
+        if ((visited[w] & bit) === 0) {
+          const ncls = (nidx / 2187) | 0, nt = nidx - ncls * 2187, nbase = FSbase[ncls];
+          for (let ci = dupCompStart[ncls]; ci < dupCompStart[ncls + 1]; ci++) {
+            const dup = nbase + twistSym[dupComps[ci] * 2187 + nt];
+            visited[dup >> 5] |= 1 << (dup & 31);
+            exactDist[dup] = d;
+          }
+          if (nlen === next.length) { const g = new Uint32Array(next.length * 2); g.set(next); next = g; }
+          next[nlen++] = nidx;
         }
       }
     }
     frontier = next;
-    frontierLen = nextLen;
+    flen = nlen;
   }
+}
+// Phase-1 distance bound: exact within radius 8, else the projection
+// maximum raised to at least 9. `phase1HRefined` adds a 1-ply
+// lookahead for beyond-radius states (exact up to distance 10).
+function phase1H(twist, flip, slice) {
+  const j = flip * 495 + slice;
+  const v = exactDist[FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + twist]];
+  if (v !== 255) return v;
+  const a = pruneTwistSlice[twist * 495 + slice];
+  const b = pruneFlipSlice[flip * 495 + slice];
+  const c = distTwistFlip[twist * 2048 + flip];
+  const pm = a > b ? (a > c ? a : c) : (b > c ? b : c);
+  return pm > EXACT_RADIUS + 1 ? pm : EXACT_RADIUS + 1;
+}
+function phase1HRefined(twist, flip, slice) {
+  const h = phase1H(twist, flip, slice);
+  if (h <= EXACT_RADIUS) return h;
+  let best = Infinity;
+  const tb = twist * 18, fb = flip * 18, sb = slice * 18;
+  for (let m = 0; m < 18; m++) {
+    const ch = phase1H(twistMove[tb + m], flipMove[fb + m], sliceMove[sb + m]);
+    if (ch < best) { best = ch; if (best <= EXACT_RADIUS) break; }
+  }
+  return best + 1;
 }
 const pruneEdgeSlicePerm = bfsPairPhase2(40320, 24, (() => {
   const t = new Uint16Array(40320 * 18);
@@ -467,14 +651,6 @@ const distCornerSlice = (() => {
 const phase2LBcorner = new Uint8Array(40320);
 for (let cp = 0; cp < 40320; cp++) phase2LBcorner[cp] = distCornerSlice[cp * 495 + SOLVED_SLICE];
 
-// Phase-1 distance to the subgroup: maximum of the twist/slice,
-// flip/slice and twist/flip projection distances.
-function phase1H(twist, flip, slice) {
-  const a = pruneTwistSlice[twist * 495 + slice];
-  const b = pruneFlipSlice[flip * 495 + slice];
-  const c = distTwistFlip[twist * 2048 + flip];
-  return a > b ? (a > c ? a : c) : (b > c ? b : c);
-}
 // Lower bound on the total remaining moves from a phase-1 state.
 function totalLB(twist, flip, slice, cp) {
   let h = phase1H(twist, flip, slice);
@@ -510,14 +686,12 @@ for (let i = 0; i < 24; i++) p2Buf.push({ s: new Int8Array(10), cp: new Uint16Ar
 // or null when none exists.
 let p2BestLen = 0;
 let p2BestPath = null;
-function phase2BB(cp, ep, sp, depth, prevFace, path) {
-  if (cp === 0 && ep === 0 && sp === 0) {
-    p2BestLen = depth;
-    p2BestPath = path.slice();
-    return;
-  }
-  if (depth + phase2LB(cp, ep, sp) >= p2BestLen) return;
-  if (--nodesLeft < 0) throw BUDGET_OUT;
+const p2Path = new Int8Array(24);
+const p2BestArr = new Int8Array(24);
+// Generate phase-2 children into p2Buf[depth], pruned against `limit`
+// (a child is kept when depth + 1 + childLB < limit), sorted by lower
+// bound with ties by move slot (deterministic). Returns the count.
+function fillP2Children(cp, ep, sp, depth, prevFace, limit) {
   const buf = p2Buf[depth];
   let n = 0;
   for (let s = 0; s < 10; s++) {
@@ -526,11 +700,10 @@ function phase2BB(cp, ep, sp, depth, prevFace, path) {
     if (prevFace >= 0 && face % 3 === prevFace % 3 && face < prevFace) continue;
     const nc = cornerMove[cp * 18 + m], ne = udEdgeMove[ep * 10 + s], nsp = slicePermMove[sp * 10 + s];
     const ch = phase2LB(nc, ne, nsp);
-    if (depth + 1 + ch >= p2BestLen) continue;
+    if (depth + 1 + ch >= limit) continue;
     buf.s[n] = s; buf.cp[n] = nc; buf.ep[n] = ne; buf.sp[n] = nsp; buf.h[n] = ch;
     n++;
   }
-  // Insertion sort children by lower bound, ties by move slot (deterministic).
   for (let i = 1; i < n; i++) {
     const s = buf.s[i], c = buf.cp[i], e = buf.ep[i], p = buf.sp[i], h = buf.h[i];
     let j = i - 1;
@@ -540,21 +713,64 @@ function phase2BB(cp, ep, sp, depth, prevFace, path) {
     }
     buf.s[j + 1] = s; buf.cp[j + 1] = c; buf.ep[j + 1] = e; buf.sp[j + 1] = p; buf.h[j + 1] = h;
   }
+  return n;
+}
+function phase2BB(cp, ep, sp, depth, prevFace) {
+  if (cp === 0 && ep === 0 && sp === 0) {
+    p2BestLen = depth;
+    for (let i = 0; i < depth; i++) p2BestArr[i] = p2Path[i];
+    p2BestPath = Array.from(p2BestArr.slice(0, depth));
+    return;
+  }
+  if (depth + phase2LB(cp, ep, sp) >= p2BestLen) return;
+  if (--nodesLeft < 0) throw BUDGET_OUT;
+  const buf = p2Buf[depth];
+  const n = fillP2Children(cp, ep, sp, depth, prevFace, p2BestLen);
   for (let i = 0; i < n; i++) {
     if (depth + 1 + buf.h[i] >= p2BestLen) continue;
-    path.push(PHASE2_MOVES[buf.s[i]]);
-    phase2BB(buf.cp[i], buf.ep[i], buf.sp[i], depth + 1, MOVE_FACE[PHASE2_MOVES[buf.s[i]]], path);
-    path.pop();
+    p2Path[depth] = PHASE2_MOVES[buf.s[i]];
+    phase2BB(buf.cp[i], buf.ep[i], buf.sp[i], depth + 1, MOVE_FACE[PHASE2_MOVES[buf.s[i]]]);
   }
 }
 function phase2Solve(cp, ep, sp, maxLen) {
   // The subgroup diameter in the half-turn metric is 18, so a larger bound
   // never helps; capping also keeps the search finite when maxLen is
-  // unbounded (no incumbent solution yet).
+  // unbounded (no incumbent solution yet). Returns an optimal solution
+  // of length at most maxLen, or null when none exists (proven).
   p2BestLen = Math.min(maxLen, 18) + 1;
   p2BestPath = null;
-  phase2BB(cp, ep, sp, 0, -1, []);
+  phase2BB(cp, ep, sp, 0, -1);
   return p2BestPath;
+}
+// Greedy phase-2 dive: depth-first by lower bound, first solution wins.
+// Seeds the first incumbent without paying to prove phase-2 optimality
+// for that leaf. Aborts (returns null) after a node cap; the caller
+// then falls back to the branch-and-bound.
+const GREEDY_ABORT = { tag: 'greedyAbort' };
+let greedyLeft = 0;
+function phase2GreedyDFS(cp, ep, sp, depth, prevFace) {
+  if (cp === 0 && ep === 0 && sp === 0) return depth;
+  if (depth + phase2LB(cp, ep, sp) > 18) return -1;
+  if (--nodesLeft < 0) throw BUDGET_OUT;
+  if (--greedyLeft < 0) throw GREEDY_ABORT;
+  const buf = p2Buf[depth];
+  const n = fillP2Children(cp, ep, sp, depth, prevFace, 19);
+  for (let i = 0; i < n; i++) {
+    p2Path[depth] = PHASE2_MOVES[buf.s[i]];
+    const r = phase2GreedyDFS(buf.cp[i], buf.ep[i], buf.sp[i], depth + 1, MOVE_FACE[PHASE2_MOVES[buf.s[i]]]);
+    if (r >= 0) return r;
+  }
+  return -1;
+}
+function phase2Greedy(cp, ep, sp) {
+  greedyLeft = 30000;
+  try {
+    const len = phase2GreedyDFS(cp, ep, sp, 0, -1);
+    return len >= 0 ? Array.from(p2Path.slice(0, len)) : null;
+  } catch (e) {
+    if (e === GREEDY_ABORT) return null;
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -599,17 +815,38 @@ function startPhase2(d1, cp) {
     throw FOUND_T;
   }
   const key = (cp * 40320 + epC) * 24 + sp;
+  // Cache entry: { len, sol, lb } — len/sol hold a known solution when
+  // one is known, lb is a proven lower bound on the optimal phase-2
+  // length (lb === len means the stored solution is optimal).
   let entry = phase2Cache.get(key);
-  if (entry === undefined || (entry.lb !== undefined && d1 + entry.lb < bestLen)) {
-    const maxLen = bestLen - 1 - d1;
-    const sol2 = phase2Solve(cp, epC, sp, maxLen);
-    entry = sol2 !== null ? { len: sol2.length, sol: sol2 } : { lb: maxLen + 1 };
+  if (entry === undefined) {
+    const lb0 = phase2LB(cp, epC, sp);
+    if (bestLen === Infinity) {
+      const sol2 = phase2Greedy(cp, epC, sp);
+      entry = sol2 !== null ? { len: sol2.length, sol: sol2, lb: lb0 } : { lb: lb0 };
+    } else {
+      const maxLen = bestLen - 1 - d1;
+      const sol2 = phase2Solve(cp, epC, sp, maxLen);
+      entry = sol2 !== null ? { len: sol2.length, sol: sol2, lb: sol2.length } : { lb: maxLen + 1 };
+    }
     if (phase2CacheTotal < 400000) { phase2Cache.set(key, entry); phase2CacheTotal++; }
   }
   if (entry.len !== undefined && d1 + entry.len < bestLen) {
     bestLen = d1 + entry.len;
     bestMoves = Array.from(pathArr.slice(0, d1)).concat(entry.sol);
     if (bestLen <= FULL_POINTS_MOVES) throw FOUND_T;
+  }
+  if (d1 + entry.lb < bestLen && (entry.len === undefined || entry.lb < entry.len)) {
+    const maxLen = bestLen - 1 - d1;
+    const sol2 = phase2Solve(cp, epC, sp, maxLen);
+    if (sol2 !== null) {
+      entry.len = sol2.length; entry.sol = sol2; entry.lb = sol2.length;
+      bestLen = d1 + entry.len;
+      bestMoves = Array.from(pathArr.slice(0, d1)).concat(entry.sol);
+      if (bestLen <= FULL_POINTS_MOVES) throw FOUND_T;
+    } else if (maxLen + 1 > entry.lb) {
+      entry.lb = maxLen + 1;
+    }
   }
 }
 // Per-depth child buffers for phase1DFS (children are generated with their
@@ -624,51 +861,40 @@ for (let i = 0; i < 20; i++) p1Buf.push({ m: new Int8Array(18), t: new Int16Arra
 // (another move order reaching the same state) prunes immediately when
 // depth + bound >= bestLen. Cleared per searchView call (keys are
 // view-relative coordinates).
+// Direct-mapped with interleaved entries (key lo, key hi with the
+// bound packed above bit 24, generation stamp): one slot per hash,
+// collisions overwrite (a stored bound is only ever applied after an
+// exact key match, so overwriting loses hits but never soundness).
+// The generation stamp clears the table per searchView in O(1).
 const TT_SIZE = 1 << 22;
-const ttKeys = new Float64Array(TT_SIZE);
-const ttVals = new Uint8Array(TT_SIZE);
-function ttKeyOf(twist, flip, slice, cp, prevFace, togo) {
-  return ((((twist * 2048 + flip) * 495 + slice) * 40320 + cp) * 7 + (prevFace + 1)) * 17 + togo;
+const ttEntries = new Uint32Array(TT_SIZE * 3);
+let ttGen = 0;
+function ttProbe(lo, hi) {
+  const h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
+  const slot = ((h ^ (h >>> 16)) & (TT_SIZE - 1)) * 3;
+  if (ttEntries[slot + 2] !== ttGen) return -1;
+  return ttEntries[slot] === lo && (ttEntries[slot + 1] & 0xffffff) === hi ? ttEntries[slot + 1] >>> 24 : -1;
 }
-function ttProbe(key) {
-  const lo = key % 4294967296;
-  const hi = (key - lo) / 4294967296;
-  let h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
-  while (true) {
-    const slot = h & (TT_SIZE - 1);
-    const k = ttKeys[slot];
-    if (k === -1) return -1;
-    if (k === key) return ttVals[slot];
-    h++;
-  }
+function ttStore(lo, hi, v) {
+  const h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
+  const slot = ((h ^ (h >>> 16)) & (TT_SIZE - 1)) * 3;
+  ttEntries[slot] = lo;
+  ttEntries[slot + 1] = hi | (v << 24);
+  ttEntries[slot + 2] = ttGen;
 }
-function ttStore(key, v) {
-  const lo = key % 4294967296;
-  const hi = (key - lo) / 4294967296;
-  let h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
-  while (true) {
-    const slot = h & (TT_SIZE - 1);
-    const k = ttKeys[slot];
-    if (k === -1 || k === key) { ttKeys[slot] = key; ttVals[slot] = v; return; }
-    h++;
-  }
-}
-function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
+function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1, bound) {
   if (--nodesLeft < 0) throw BUDGET_OUT;
   if (h1 > togo) return;
-  const p2c = phase2LBcorner[cp];
-  const cs = distCornerSlice[cp * 495 + slice];
-  let bound = h1 > p2c ? h1 : p2c;
-  if (cs > bound) bound = cs;
   if (depth + bound >= bestLen) return;
   if (togo === 0) {
     if (h1 === 0 && (depth === 0 || !IN_P2[pathArr[depth - 1]])) startPhase2(depth, cp);
     return;
   }
-  let ttKey = -1;
+  let ttLo = 0, ttHi = 0;
   if (depth >= 2) {
-    ttKey = ttKeyOf(twist, flip, slice, cp, prevFace, togo);
-    const tv = ttProbe(ttKey);
+    ttLo = (twist * 2048 + flip) * 495 + slice;
+    ttHi = cp * 119 + (prevFace + 1) * 17 + togo;
+    const tv = ttProbe(ttLo, ttHi);
     if (tv >= 0 && depth + tv >= bestLen) return;
   }
   const tb = twist * 18, fb = flip * 18, sb = slice * 18, cb = cp * 18;
@@ -679,13 +905,41 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
   for (let ai = 0; ai < allowed.length; ai++) {
     const m = allowed[ai];
     const nt = twistMove[tb + m], nf = flipMove[fb + m], ns = sliceMove[sb + m];
-    const a = pruneTwistSlice[nt * 495 + ns], b = pruneFlipSlice[nf * 495 + ns], c = distTwistFlip[nt * 2048 + nf];
-    let ch1 = a > b ? (a > c ? a : c) : (b > c ? b : c);
+    // Projection maximum first (small cache-resident tables); the exact
+    // table (141 MB, random access) is only touched for survivors.
+    const pa = pruneTwistSlice[nt * 495 + ns], pb = pruneFlipSlice[nf * 495 + ns], pc = distTwistFlip[nt * 2048 + nf];
+    let ch1 = pa > pb ? (pa > pc ? pa : pc) : (pb > pc ? pb : pc);
     if (ch1 > togo1) continue;
-    if (ch1 < EXACT_RADIUS + 1) {
-      const ex = exactLookup((nt * 2048 + nf) * 495 + ns);
-      ch1 = ex >= 0 ? ex : EXACT_RADIUS + 1;
+    const j = nf * 495 + ns;
+    const v = exactDist[FSbase[FSclass[j]] + twistSym[FSk[j] * 2187 + nt]];
+    if (v !== 255) {
+      ch1 = v;
       if (ch1 > togo1) continue;
+    } else {
+      if (ch1 < EXACT_RADIUS + 1) ch1 = EXACT_RADIUS + 1;
+      if (ch1 > togo1) continue;
+      if (togo1 <= 11) {
+        // Beyond the exact radius: refine with a 1-ply lookahead over
+        // the moves the search may legally play next (the minimum
+        // grandchild bound plus one). Only worth its cost when the
+        // refined bound can still prune (togo1 <= 11).
+        let best = 99;
+        const ntb = nt * 18, nfb = nf * 18, nsb = ns * 18;
+        const allowed2 = ALLOWED[MOVE_FACE[m] + 1];
+        for (let ai2 = 0; ai2 < allowed2.length; ai2++) {
+          const m2 = allowed2[ai2];
+          const gt = twistMove[ntb + m2], gf = flipMove[nfb + m2], gs = sliceMove[nsb + m2];
+          const ga = pruneTwistSlice[gt * 495 + gs], gb = pruneFlipSlice[gf * 495 + gs], gc = distTwistFlip[gt * 2048 + gf];
+          let gh = ga > gb ? (ga > gc ? ga : gc) : (gb > gc ? gb : gc);
+          if (gh >= best) continue;
+          const gj = gf * 495 + gs;
+          const gv = exactDist[FSbase[FSclass[gj]] + twistSym[FSk[gj] * 2187 + gt]];
+          gh = gv !== 255 ? gv : (gh > EXACT_RADIUS + 1 ? gh : EXACT_RADIUS + 1);
+          if (gh < best) { best = gh; if (best <= EXACT_RADIUS) break; }
+        }
+        ch1 = best + 1;
+        if (ch1 > togo1) continue;
+      }
     }
     const ncp = cornerMove[cb + m];
     const ncs = distCornerSlice[ncp * 495 + ns];
@@ -711,9 +965,9 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
   for (let i = 0; i < n; i++) {
     if (depth + 1 + buf.b[i] >= bestLen) continue;
     pathArr[depth] = buf.m[i];
-    phase1DFS(buf.t[i], buf.f[i], buf.s[i], buf.cp[i], depth + 1, togo1, MOVE_FACE[buf.m[i]], buf.h[i]);
+    phase1DFS(buf.t[i], buf.f[i], buf.s[i], buf.cp[i], depth + 1, togo1, MOVE_FACE[buf.m[i]], buf.h[i], buf.b[i]);
   }
-  if (ttKey >= 0 && bestLen !== Infinity) ttStore(ttKey, bestLen - depth);
+  if (depth >= 2 && bestLen !== Infinity) ttStore(ttLo, ttHi, bestLen - depth);
 }
 // Run phase-1 rounds d1From..d1To on one cube view with a node budget.
 // Returns the next uncompleted round, the cost of the last completed
@@ -721,9 +975,10 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
 function searchView(cube, budget, d1From, d1To, cache) {
   const twist = twistOf(cube.co), flip = flipOf(cube.eo), slice = sliceOf(cube.ep), cp = cornerPermOf(cube.cp);
   ep0Ref = Int8Array.from(cube.ep);
-  const d1min = phase1H(twist, flip, slice);
+  const d1min = phase1HRefined(twist, flip, slice);
+  const rootBound = Math.max(d1min, totalLB(twist, flip, slice, cp));
   phase2Cache = cache;
-  ttKeys.fill(-1);
+  ttGen++;
   nodesLeft = budget;
   let d1 = Math.max(d1From, d1min);
   let lastCost = 0;
@@ -731,7 +986,7 @@ function searchView(cube, budget, d1From, d1To, cache) {
   try {
     for (; d1 <= d1To && d1 < bestLen && d1 <= 16; d1++) {
       const before = nodesLeft;
-      phase1DFS(twist, flip, slice, cp, 0, d1, -1, d1min);
+      phase1DFS(twist, flip, slice, cp, 0, d1, -1, d1min, rootBound);
       lastCost = before - nodesLeft;
       if (bestLen <= FULL_POINTS_MOVES) { d1++; break; }
     }
@@ -799,7 +1054,7 @@ function runView(rec, viewIdx, budget, d1To) {
   return r;
 }
 
-const TOTAL_NODE_BUDGET = 22000000;
+const TOTAL_NODE_BUDGET = 30000000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inputDir, { withFileTypes: true })
@@ -883,8 +1138,7 @@ function runStage(maxD1, minBest, reserve, exactD1) {
 }
 runStage(12, 0, 0, false);
 runStage(13, 20, 0, false);
-runStage(13, 0, 24000000, false);
-runStage(14, 19, 0, true);
+runStage(14, 20, 0, true);
 runStage(13, 0, 0, false);
 runStage(14, 0, 0, true);
 runStage(15, 0, 0, true);
