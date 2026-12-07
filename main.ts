@@ -616,6 +616,43 @@ function startPhase2(d1, cp) {
 // bounds, pruned, sorted best-first, then recursed in that order).
 const p1Buf = [];
 for (let i = 0; i < 20; i++) p1Buf.push({ m: new Int8Array(18), t: new Int16Array(18), f: new Int16Array(18), s: new Int16Array(18), cp: new Uint16Array(18), h: new Uint8Array(18), b: new Uint8Array(18) });
+// Phase-1 transposition table: maps a phase-1 state (twist, flip, slice,
+// cornerPerm, prevFace, togo) to a proven lower bound on the REMAINING
+// moves (phase-1 remainder plus phase 2) needed from it. When a subtree
+// at depth d finishes exploring with incumbent bestLen B, no solution
+// shorter than B passes through it, so B - d is stored; a later visit
+// (another move order reaching the same state) prunes immediately when
+// depth + bound >= bestLen. Cleared per searchView call (keys are
+// view-relative coordinates).
+const TT_SIZE = 1 << 22;
+const ttKeys = new Float64Array(TT_SIZE);
+const ttVals = new Uint8Array(TT_SIZE);
+function ttKeyOf(twist, flip, slice, cp, prevFace, togo) {
+  return ((((twist * 2048 + flip) * 495 + slice) * 40320 + cp) * 7 + (prevFace + 1)) * 17 + togo;
+}
+function ttProbe(key) {
+  const lo = key % 4294967296;
+  const hi = (key - lo) / 4294967296;
+  let h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
+  while (true) {
+    const slot = h & (TT_SIZE - 1);
+    const k = ttKeys[slot];
+    if (k === -1) return -1;
+    if (k === key) return ttVals[slot];
+    h++;
+  }
+}
+function ttStore(key, v) {
+  const lo = key % 4294967296;
+  const hi = (key - lo) / 4294967296;
+  let h = (Math.imul(lo | 0, 2654435761) ^ Math.imul(hi | 0, 2246822519)) >>> 0;
+  while (true) {
+    const slot = h & (TT_SIZE - 1);
+    const k = ttKeys[slot];
+    if (k === -1 || k === key) { ttKeys[slot] = key; ttVals[slot] = v; return; }
+    h++;
+  }
+}
 function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
   if (--nodesLeft < 0) throw BUDGET_OUT;
   if (h1 > togo) return;
@@ -627,6 +664,12 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
   if (togo === 0) {
     if (h1 === 0 && (depth === 0 || !IN_P2[pathArr[depth - 1]])) startPhase2(depth, cp);
     return;
+  }
+  let ttKey = -1;
+  if (depth >= 2) {
+    ttKey = ttKeyOf(twist, flip, slice, cp, prevFace, togo);
+    const tv = ttProbe(ttKey);
+    if (tv >= 0 && depth + tv >= bestLen) return;
   }
   const tb = twist * 18, fb = flip * 18, sb = slice * 18, cb = cp * 18;
   const allowed = ALLOWED[prevFace + 1];
@@ -670,6 +713,7 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
     pathArr[depth] = buf.m[i];
     phase1DFS(buf.t[i], buf.f[i], buf.s[i], buf.cp[i], depth + 1, togo1, MOVE_FACE[buf.m[i]], buf.h[i]);
   }
+  if (ttKey >= 0 && bestLen !== Infinity) ttStore(ttKey, bestLen - depth);
 }
 // Run phase-1 rounds d1From..d1To on one cube view with a node budget.
 // Returns the next uncompleted round, the cost of the last completed
@@ -679,6 +723,7 @@ function searchView(cube, budget, d1From, d1To, cache) {
   ep0Ref = Int8Array.from(cube.ep);
   const d1min = phase1H(twist, flip, slice);
   phase2Cache = cache;
+  ttKeys.fill(-1);
   nodesLeft = budget;
   let d1 = Math.max(d1From, d1min);
   let lastCost = 0;
@@ -754,7 +799,7 @@ function runView(rec, viewIdx, budget, d1To) {
   return r;
 }
 
-const TOTAL_NODE_BUDGET = 22000000;
+const TOTAL_NODE_BUDGET = 24000000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inputDir, { withFileTypes: true })
