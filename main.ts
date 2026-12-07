@@ -612,11 +612,18 @@ function startPhase2(d1, cp) {
     if (bestLen <= FULL_POINTS_MOVES) throw FOUND_T;
   }
 }
+// Per-depth child buffers for phase1DFS (children are generated with their
+// bounds, pruned, sorted best-first, then recursed in that order).
+const p1Buf = [];
+for (let i = 0; i < 20; i++) p1Buf.push({ m: new Int8Array(18), t: new Int16Array(18), f: new Int16Array(18), s: new Int16Array(18), cp: new Uint16Array(18), h: new Uint8Array(18), b: new Uint8Array(18) });
 function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
   if (--nodesLeft < 0) throw BUDGET_OUT;
   if (h1 > togo) return;
   const p2c = phase2LBcorner[cp];
-  if (depth + (h1 > p2c ? h1 : p2c) >= bestLen) return;
+  const cs = distCornerSlice[cp * 495 + slice];
+  let bound = h1 > p2c ? h1 : p2c;
+  if (cs > bound) bound = cs;
+  if (depth + bound >= bestLen) return;
   if (togo === 0) {
     if (h1 === 0 && (depth === 0 || !IN_P2[pathArr[depth - 1]])) startPhase2(depth, cp);
     return;
@@ -624,18 +631,44 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
   const tb = twist * 18, fb = flip * 18, sb = slice * 18, cb = cp * 18;
   const allowed = ALLOWED[prevFace + 1];
   const togo1 = togo - 1;
+  const buf = p1Buf[depth];
+  let n = 0;
   for (let ai = 0; ai < allowed.length; ai++) {
     const m = allowed[ai];
     const nt = twistMove[tb + m], nf = flipMove[fb + m], ns = sliceMove[sb + m];
     const a = pruneTwistSlice[nt * 495 + ns], b = pruneFlipSlice[nf * 495 + ns], c = distTwistFlip[nt * 2048 + nf];
     let ch1 = a > b ? (a > c ? a : c) : (b > c ? b : c);
-    if (ch1 < EXACT_RADIUS + 1 && ch1 <= togo1) {
+    if (ch1 > togo1) continue;
+    if (ch1 < EXACT_RADIUS + 1) {
       const ex = exactLookup((nt * 2048 + nf) * 495 + ns);
       ch1 = ex >= 0 ? ex : EXACT_RADIUS + 1;
+      if (ch1 > togo1) continue;
     }
-    if (ch1 > togo1) continue;
-    pathArr[depth] = m;
-    phase1DFS(nt, nf, ns, cornerMove[cb + m], depth + 1, togo1, MOVE_FACE[m], ch1);
+    const ncp = cornerMove[cb + m];
+    const ncs = distCornerSlice[ncp * 495 + ns];
+    const np2c = phase2LBcorner[ncp];
+    let cbnd = ch1 > np2c ? ch1 : np2c;
+    if (ncs > cbnd) cbnd = ncs;
+    if (depth + 1 + cbnd >= bestLen) continue;
+    buf.m[n] = m; buf.t[n] = nt; buf.f[n] = nf; buf.s[n] = ns; buf.cp[n] = ncp; buf.h[n] = ch1; buf.b[n] = cbnd;
+    n++;
+  }
+  // Insertion sort children by bound, ties by move index (deterministic):
+  // diving into the most promising child first finds short phase-2
+  // finishes early, which tightens bestLen and prunes the rest.
+  for (let i = 1; i < n; i++) {
+    const m = buf.m[i], t = buf.t[i], f = buf.f[i], s = buf.s[i], c = buf.cp[i], h = buf.h[i], b = buf.b[i];
+    let j = i - 1;
+    while (j >= 0 && (buf.b[j] > b || (buf.b[j] === b && buf.m[j] > m))) {
+      buf.m[j + 1] = buf.m[j]; buf.t[j + 1] = buf.t[j]; buf.f[j + 1] = buf.f[j]; buf.s[j + 1] = buf.s[j]; buf.cp[j + 1] = buf.cp[j]; buf.h[j + 1] = buf.h[j]; buf.b[j + 1] = buf.b[j];
+      j--;
+    }
+    buf.m[j + 1] = m; buf.t[j + 1] = t; buf.f[j + 1] = f; buf.s[j + 1] = s; buf.cp[j + 1] = c; buf.h[j + 1] = h; buf.b[j + 1] = b;
+  }
+  for (let i = 0; i < n; i++) {
+    if (depth + 1 + buf.b[i] >= bestLen) continue;
+    pathArr[depth] = buf.m[i];
+    phase1DFS(buf.t[i], buf.f[i], buf.s[i], buf.cp[i], depth + 1, togo1, MOVE_FACE[buf.m[i]], buf.h[i]);
   }
 }
 // Run phase-1 rounds d1From..d1To on one cube view with a node budget.
@@ -710,6 +743,7 @@ function runView(rec, viewIdx, budget, d1To) {
     if (moves.length === foundLen && solvesCube(rec.cube, moves)) {
       rec.bestLen = foundLen;
       rec.bestMoves = moves;
+      writeSolution(rec);
     }
   }
   vs.nextD1 = r.nextD1;
@@ -718,7 +752,7 @@ function runView(rec, viewIdx, budget, d1To) {
   return r;
 }
 
-const TOTAL_NODE_BUDGET = 26000000;
+const TOTAL_NODE_BUDGET = 30000000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inputDir, { withFileTypes: true })
@@ -727,26 +761,40 @@ const ids = readdirSync(inputDir, { withFileTypes: true })
   .sort();
 const records = new Map();
 let pool = TOTAL_NODE_BUDGET;
-// Phase A: every view of every cube runs rounds up to d1 = 11 with a
-// small slice, which finds first solutions and measures each view's
-// round costs for the greedy phase.
+// Solutions are written as soon as they improve (and an empty file exists
+// for every instance from the start), so a wall-clock kill still leaves a
+// complete, valid output set. Write timing never affects the bytes: the
+// search itself is budgeted by node count only.
+function writeSolution(rec) {
+  const moves = rec.bestMoves ?? [];
+  mkdirSync(`${outputDir}/${rec.id}`, { recursive: true });
+  writeFileSync(`${outputDir}/${rec.id}/solution.txt`, moves.map((m) => MOVE_NAMES[m]).join(' ') + (moves.length ? '\n' : ''));
+}
 for (let i = 0; i < ids.length; i++) {
   const id = ids[i];
   let facelets = '';
   try { facelets = readFileSync(`${inputDir}/${id}/cube.txt`, 'utf8').trim(); } catch { facelets = ''; }
-  const rec = { facelets, cube: null, bestLen: Infinity, bestMoves: null, rootLB: 0, viewStates: [] };
+  const rec = { id, facelets, cube: null, bestLen: Infinity, bestMoves: null, rootLB: 0, viewStates: [] };
   for (let v = 0; v < VIEWS.length; v++) rec.viewStates.push({ nextD1: 0, lastCost: 0, exhausted: false, cache: new Map(), failEst: 0 });
   if (/^[URFDLB]{54}$/.test(facelets)) {
     rec.cube = cubeFromFacelets(facelets);
     if (rec.cube !== null) {
       rec.rootLB = totalLB(twistOf(rec.cube.co), flipOf(rec.cube.eo), sliceOf(rec.cube.ep), cornerPermOf(rec.cube.cp));
-      for (let v = 0; v < VIEWS.length && pool > 0; v++) {
-        const r = runView(rec, v, 600000, 11);
-        pool -= r.used;
-      }
     }
   }
   records.set(id, rec);
+  writeSolution(rec);
+}
+// Phase A: every view of every cube runs rounds up to d1 = 11 with a
+// small slice, which finds first solutions and measures each view's
+// round costs for the greedy phase.
+for (let i = 0; i < ids.length; i++) {
+  const rec = records.get(ids[i]);
+  if (rec.cube === null) continue;
+  for (let v = 0; v < VIEWS.length && pool > 0; v++) {
+    const r = runView(rec, v, 600000, 11);
+    pool -= r.used;
+  }
 }
 // Phase B: staged round allocation. Rounds run in order of increasing
 // phase-1 depth across all views (cheapest estimated round first within
@@ -800,8 +848,5 @@ for (const id of ids) {
   if (rec.cube !== null && rec.bestMoves === null) runView(rec, 0, 50000000, 16);
 }
 for (const id of ids) {
-  const rec = records.get(id);
-  const moves = rec.bestMoves ?? [];
-  mkdirSync(`${outputDir}/${id}`, { recursive: true });
-  writeFileSync(`${outputDir}/${id}/solution.txt`, moves.map((m) => MOVE_NAMES[m]).join(' ') + (moves.length ? '\n' : ''));
+  writeSolution(records.get(id));
 }
