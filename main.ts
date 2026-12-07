@@ -352,60 +352,10 @@ const pruneTwistSlice = bfsPair(2187, 495, 0, SOLVED_SLICE, twistMove, sliceMove
 const pruneFlipSlice = bfsPair(2048, 495, 0, SOLVED_SLICE, flipMove, sliceMove);
 const distTwistFlip = bfsPair(2187, 2048, 0, 0, twistMove, flipMove);
 const pruneCornerSlicePerm = bfsPairPhase2(40320, 24, cornerMove, slicePermMove);
-// Exact phase-1 distance within radius 7 of the subgroup, by BFS over
-// (twist, flip, slice) states in an open-addressing hash table (key and
-// distance interleaved). A state absent from the table has exact
-// distance at least 8, which also strengthens the bound.
-const EXACT_RADIUS = 7;
-const EXACT_SIZE = 1 << 25;
-const exactKeys = new Uint32Array(EXACT_SIZE).fill(0xffffffff);
-const exactDist = new Uint8Array(EXACT_SIZE);
-function exactInsert(key, d) {
-  let h = (Math.imul(key, 2654435761) >>> 7);
-  while (true) {
-    const slot = h & (EXACT_SIZE - 1);
-    if (exactKeys[slot] === 0xffffffff) { exactKeys[slot] = key; exactDist[slot] = d; return true; }
-    if (exactKeys[slot] === key) return false;
-    h++;
-  }
-}
-function exactLookup(key) {
-  let h = (Math.imul(key, 2654435761) >>> 7);
-  while (true) {
-    const slot = h & (EXACT_SIZE - 1);
-    const k = exactKeys[slot];
-    if (k === 0xffffffff) return -1;
-    if (k === key) return exactDist[slot];
-    h++;
-  }
-}
-{
-  exactInsert(SOLVED_SLICE, 0);
-  let frontier = new Uint32Array(1 << 16);
-  let frontierLen = 1;
-  frontier[0] = SOLVED_SLICE;
-  for (let d = 1; d <= EXACT_RADIUS; d++) {
-    let next = new Uint32Array(Math.max(1 << 16, frontierLen * 12));
-    let nextLen = 0;
-    for (let fi = 0; fi < frontierLen; fi++) {
-      const key = frontier[fi];
-      const s = key % 495;
-      const tmp = (key / 495) | 0;
-      const f = tmp % 2048;
-      const t = (tmp / 2048) | 0;
-      const tb = t * 18, fb = f * 18, sb = s * 18;
-      for (let m = 0; m < 18; m++) {
-        const nk = (twistMove[tb + m] * 2048 + flipMove[fb + m]) * 495 + sliceMove[sb + m];
-        if (exactInsert(nk, d)) {
-          if (nextLen === next.length) { const grown = new Uint32Array(next.length * 2); grown.set(next); next = grown; }
-          next[nextLen++] = nk;
-        }
-      }
-    }
-    frontier = next;
-    frontierLen = nextLen;
-  }
-}
+// (An exact radius-7 (twist, flip, slice) hash table was measured to
+// contribute no score at this budget — the projection bounds plus the
+// corner/slice bound prune equivalently — so it was removed: it cost
+// ~170 MB, seconds of build time, and a hash probe per child.)
 const pruneEdgeSlicePerm = bfsPairPhase2(40320, 24, (() => {
   const t = new Uint16Array(40320 * 18);
   for (let c = 0; c < 40320; c++) for (let s = 0; s < 10; s++) t[c * 18 + PHASE2_MOVES[s]] = udEdgeMove[c * 10 + s];
@@ -639,11 +589,6 @@ function phase1DFS(twist, flip, slice, cp, depth, togo, prevFace, h1) {
     const a = pruneTwistSlice[nt * 495 + ns], b = pruneFlipSlice[nf * 495 + ns], c = distTwistFlip[nt * 2048 + nf];
     let ch1 = a > b ? (a > c ? a : c) : (b > c ? b : c);
     if (ch1 > togo1) continue;
-    if (ch1 < EXACT_RADIUS + 1) {
-      const ex = exactLookup((nt * 2048 + nf) * 495 + ns);
-      ch1 = ex >= 0 ? ex : EXACT_RADIUS + 1;
-      if (ch1 > togo1) continue;
-    }
     const ncp = cornerMove[cb + m];
     const ncs = distCornerSlice[ncp * 495 + ns];
     const np2c = phase2LBcorner[ncp];
@@ -754,7 +699,7 @@ function runView(rec, viewIdx, budget, d1To) {
   return r;
 }
 
-const TOTAL_NODE_BUDGET = 18000000;
+const TOTAL_NODE_BUDGET = 32000000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inputDir, { withFileTypes: true })

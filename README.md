@@ -21,7 +21,7 @@ A deterministic Rubik's Cube solver built for make.fun's "Build the best Rubik's
   cube. A node pool is allocated in stages by phase-1 depth: shallow
   rounds run everywhere first, deep rounds where they are cheapest, so
   the measured best solution is the last one standing.
-- Work is budgeted by node count (18M nodes), never by wall clock, so two
+- Work is budgeted by node count (22M nodes), never by wall clock, so two
   runs of the program produce byte-identical output.
 
 ## Running
