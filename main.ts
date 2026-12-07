@@ -799,7 +799,7 @@ function runView(rec, viewIdx, budget, d1To) {
   return r;
 }
 
-const TOTAL_NODE_BUDGET = 24000000;
+const TOTAL_NODE_BUDGET = 22000000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inputDir, { withFileTypes: true })
